@@ -11,6 +11,13 @@
 // they match that, as in the extensions; a login can be linked to an app once
 // the user confirms it, after the app checked whether the login's site lists
 // the app as its own (Digital Asset Links).
+//
+// It's also the passkey screen (PasskeyActivity), for Credential Manager: it
+// saves a new passkey in the vault, or signs in with one. The app has already
+// checked that whoever asks may use passkeys for the site (its page is on the
+// site's domain, or the site lists the app as its own), and gives the hash of
+// the client data to sign; this page is the authenticator
+// (frontend/passkeys.ts).
 
 import { encryptBlob, initWasm } from "../../frontend/passman_crypto_glue";
 import { initTheme } from "../../frontend/theme";
@@ -33,7 +40,19 @@ import {
   type RememberedAccount,
 } from "../../frontend/deviceStore";
 import { keyProtector, unlockErrorMessage } from "../../frontend/keyProtector";
-import { callNative, startNativeApp } from "../../frontend/nativeApp";
+import {
+  NativeError,
+  callNative,
+  startNativeApp,
+} from "../../frontend/nativeApp";
+import {
+  algorithmSupported,
+  assertPasskey,
+  createPasskey,
+  fromBase64Url,
+  rpIdAllowedFor,
+  type Passkey,
+} from "../../frontend/passkeys";
 import { serverFetch, serverUrl } from "../../frontend/serverOrigin";
 import { SharedVault, SharingClient } from "../../frontend/sharedVaultModel";
 import type { VaultRoot } from "../../frontend/PassTable";
@@ -47,21 +66,39 @@ import {
   loginTables,
   loginsIn,
   NEW_TABLE,
+  passkeyPlacement,
   saveLogin,
+  savePasskey,
   webSite,
   type Login,
   type Site,
 } from "../../frontend/logins";
 
 interface AutofillContext {
-  mode: "fill" | "save";
+  mode: "fill" | "save" | "passkey-create" | "passkey-get";
   target:
     | { kind: "web"; url: string }
     | { kind: "app"; packageName: string; certHash: string; label: string };
-  /** The kinds of fields the form has. */
-  fields: { username: boolean; password: boolean; otp: boolean };
+  /** The kinds of fields the form has, when filling. */
+  fields?: { username: boolean; password: boolean; otp: boolean };
   /** What was typed, when saving. */
-  save: { username: string; password: string } | null;
+  save?: { username: string; password: string } | null;
+  /** The site's request, for passkeys. */
+  passkey?: PasskeyRequest;
+}
+
+/** A site's passkey request (PasskeyRequest.kt; base64url). */
+interface PasskeyRequest {
+  rpId: string;
+  /** Registering: the account the passkey is for. */
+  user: { id: string; name: string; displayName: string } | null;
+  /** Registering: the key types (COSE algorithms) the site accepts. */
+  algorithms: number[];
+  /** Registering: the account's passkeys the site already knows. */
+  excludeCredentials?: string[];
+  /** Signing in: the passkeys the site accepts (none: any). */
+  allowCredentials?: string[];
+  clientDataHash: string;
 }
 
 const $ = <T extends Element>(selector: string) =>
@@ -190,7 +227,9 @@ async function finishUnlock(result: LoginResult | string): Promise<void> {
   }
   lockedSection.hidden = true;
   if (context.mode === "fill") showFill();
-  else showSave();
+  else if (context.mode === "save") showSave();
+  else if (context.mode === "passkey-get") showPasskeys(context.passkey!);
+  else showPasskeyCreate(context.passkey!);
 }
 
 async function unlockWithBiometrics(): Promise<void> {
@@ -246,7 +285,7 @@ accountSelect.addEventListener("change", () => void showAccount());
 
 async function fill(login: Login): Promise<void> {
   const otp =
-    context.fields.otp && login.mfaKey ? await generateOtp(login.mfaKey) : "";
+    context.fields?.otp && login.mfaKey ? await generateOtp(login.mfaKey) : "";
   await callNative("autofillFill", {
     username: login.username,
     password: login.password,
@@ -254,8 +293,8 @@ async function fill(login: Login): Promise<void> {
   });
 }
 
-function renderLogin(login: Login, matching: boolean): HTMLLIElement {
-  const item = el("li", "af-login");
+/** The login's name, and the shared vault it's from. */
+function loginTitle(login: Login): HTMLElement {
   const title = el("div", "af-login-title");
   title.append(el("strong", "", login.name));
   if (login.source.kind === "shared") {
@@ -271,7 +310,12 @@ function renderLogin(login: Login, matching: boolean): HTMLLIElement {
         : `From the shared vault "${login.source.name}"`;
     title.append(badge);
   }
-  item.append(title);
+  return title;
+}
+
+function renderLogin(login: Login, matching: boolean): HTMLLIElement {
+  const item = el("li", "af-login");
+  item.append(loginTitle(login));
   if (login.username) item.append(el("p", "af-username", login.username));
   const actions = el("div", "af-actions");
   item.append(actions);
@@ -421,6 +465,10 @@ function showSave(): void {
 
 saveForm.addEventListener("submit", async (event) => {
   event.preventDefault();
+  if (context.mode === "passkey-create") {
+    await saveNewPasskey(context.passkey!);
+    return;
+  }
   const typed = context.save;
   if (typed == null) return;
   const submit =
@@ -577,24 +625,218 @@ async function saveOwnVault(
   };
 }
 
+// ── Passkeys ──────────────────────────────────────────────────────────────
+
+/** The error the site gets when the screen is closed (instead of the user
+ *  having cancelled). */
+let closeError: { name: string; message: string } | null = null;
+
+/** Lists the vault's passkeys for the site (own and shared). */
+function showPasskeys(request: PasskeyRequest): void {
+  fillSection.hidden = false;
+  searchInput.hidden = true;
+  const accepted = request.allowCredentials ?? [];
+  const matches = logins.flatMap((login) =>
+    login.passkeys
+      .filter(
+        (p) =>
+          p.rpId === request.rpId &&
+          (accepted.length === 0 || accepted.includes(p.credentialId)),
+      )
+      .map((passkey) => ({ login, passkey })),
+  );
+  listTitle.textContent =
+    matches.length > 0
+      ? `Passkeys for ${request.rpId}`
+      : `No passkeys saved for ${request.rpId}`;
+  loginList.replaceChildren(
+    ...matches.map(({ login, passkey }) =>
+      renderPasskey(login, passkey, request),
+    ),
+  );
+}
+
+function renderPasskey(
+  login: Login,
+  passkey: Passkey,
+  request: PasskeyRequest,
+): HTMLLIElement {
+  const item = el("li", "af-login");
+  item.append(loginTitle(login));
+  const account = passkey.username || passkey.userDisplayName;
+  if (account) item.append(el("p", "af-username", account));
+  const actions = el("div", "af-actions");
+  const signIn = button("Sign in", true);
+  signIn.addEventListener("click", async () => {
+    signIn.disabled = true;
+    try {
+      const assertion = await assertPasskey(
+        passkey,
+        fromBase64Url(request.clientDataHash),
+      );
+      await callNative("passkeyAssertion", { ...assertion });
+    } catch (e) {
+      setStatus(`Couldn't sign in: ${e instanceof Error ? e.message : e}`);
+      signIn.disabled = false;
+    }
+  });
+  actions.append(signIn);
+  item.append(actions);
+  return item;
+}
+
+/** Asks where to save a new passkey, or says why it can't be made. */
+function showPasskeyCreate(request: PasskeyRequest): void {
+  const vault = ownVault;
+  const user = request.user;
+  if (vault == null || user == null) return;
+  saveSection.hidden = false;
+  const who = user.name || user.displayName || "the account";
+  const refuse = (name: string, message: string) => {
+    saveSummary.textContent = message;
+    saveForm.hidden = true;
+    closeButton.textContent = "Done";
+    closeError = { name, message };
+  };
+  if (!algorithmSupported(request.algorithms)) {
+    refuse(
+      "NotSupportedError",
+      `${request.rpId} doesn't accept the kind of passkey Passman makes.`,
+    );
+    return;
+  }
+  // the site lists the account's passkeys so it doesn't get a second one
+  const excluded = request.excludeCredentials ?? [];
+  const existing = logins.find((l) =>
+    l.passkeys.some(
+      (p) => p.rpId === request.rpId && excluded.includes(p.credentialId),
+    ),
+  );
+  if (existing) {
+    refuse(
+      "InvalidStateError",
+      `${who} already has a passkey for ${request.rpId} in Passman (in “${existing.name}”${existing.source.kind === "shared" ? `, shared vault “${existing.source.name}”` : ""}).`,
+    );
+    return;
+  }
+  const placement = passkeyPlacement(vault, {
+    rpId: request.rpId,
+    userHandle: user.id,
+    username: user.name,
+  });
+  saveSummary.textContent =
+    placement.kind === "replace"
+      ? `Replace the passkey of ${who} for ${request.rpId}? The old one will no longer work there.`
+      : placement.kind === "add"
+        ? `Save a passkey for ${who} on ${request.rpId}, with the login “${placement.login.name}”?`
+        : `Save a passkey for ${who} on ${request.rpId}?`;
+  saveTableLabel.hidden = placement.kind !== "new";
+  saveTable.replaceChildren(
+    ...loginTables(vault).map((t) => new Option(t.name, t.id)),
+    new Option("A new table “Logins”", NEW_TABLE),
+  );
+}
+
+/** Makes the passkey, saves it in the vault and gives it to the site. */
+async function saveNewPasskey(request: PasskeyRequest): Promise<void> {
+  const user = request.user;
+  if (user == null) return;
+  const submit =
+    saveForm.querySelector<HTMLButtonElement>("button[name=save]")!;
+  submit.disabled = true;
+  setStatus("Saving…");
+  let created: Awaited<ReturnType<typeof createPasskey>>;
+  try {
+    created = await createPasskey({
+      rpId: request.rpId,
+      user,
+      clientDataHash: fromBase64Url(request.clientDataHash),
+    });
+  } catch (e) {
+    setStatus(
+      `Couldn't make the passkey: ${e instanceof Error ? e.message : e}`,
+    );
+    submit.disabled = false;
+    return;
+  }
+  const tableId = saveTable.value;
+  // saved (on the server, or on this device for later) before the site gets
+  // it, so the site never has a passkey the vault doesn't
+  const saved = await saveOwnVault((data) => {
+    savePasskey(data, created.passkey, tableId);
+  });
+  if (!saved.ok) {
+    setStatus(saved.message);
+    submit.disabled = false;
+    return;
+  }
+  await callNative("passkeyRegistration", { ...created.registration });
+}
+
 // ── Starting ──────────────────────────────────────────────────────────────
 
-closeButton.addEventListener("click", () => void callNative("autofillDone"));
+closeButton.addEventListener(
+  "click",
+  () =>
+    void (closeError
+      ? callNative("passkeyError", closeError)
+      : callNative("autofillDone")),
+);
+
+function heading(): string {
+  const request = context.passkey;
+  const app =
+    context.target.kind === "app" ? ` in ${context.target.label}` : "";
+  switch (context.mode) {
+    case "fill":
+      return `Fill into ${targetName()}`;
+    case "save":
+      return `Save a login for ${targetName()}`;
+    case "passkey-get":
+      return `Sign in to ${request?.rpId}${app}`;
+    case "passkey-create":
+      return `Save a passkey for ${request?.rpId}${app}`;
+  }
+}
 
 async function start(): Promise<void> {
   initTheme();
   await initWasm();
   await startNativeApp();
-  context = await callNative<AutofillContext>("autofillContext");
+  try {
+    context = await callNative<AutofillContext>("autofillContext");
+  } catch (e) {
+    // a passkey request that can't be answered: closing says so
+    if (e instanceof NativeError && e.kind === "refused") {
+      lockedSection.hidden = true;
+      closeButton.textContent = "Done";
+      setStatus(e.message);
+      return;
+    }
+    throw e;
+  }
   const target = context.target;
   site =
     target.kind === "web"
       ? webSite(new URL(target.url))
       : appSite(target, target.label);
-  targetLine.textContent =
-    context.mode === "fill"
-      ? `Fill into ${targetName()}`
-      : `Save a login for ${targetName()}`;
+  targetLine.textContent = heading();
+  // checked by the app already
+  const request = context.passkey;
+  if (
+    request != null &&
+    target.kind === "web" &&
+    !rpIdAllowedFor(request.rpId, target.url)
+  ) {
+    closeError = {
+      name: "SecurityError",
+      message: `This page can't use passkeys for ${request.rpId}.`,
+    };
+    lockedSection.hidden = true;
+    closeButton.textContent = "Done";
+    setStatus(closeError.message);
+    return;
+  }
   accounts = await listAccounts();
   if (accounts.length === 0) {
     noAccounts.hidden = false;

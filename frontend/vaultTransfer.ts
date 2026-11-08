@@ -8,6 +8,7 @@ import type {
   PassTableData,
   PasswordCellData,
 } from "./PassTable";
+import { decodePasskey, passkeyCell } from "./passkeys";
 import {
   SALT_LEN,
   decryptBlob,
@@ -204,10 +205,18 @@ const parsePassword =
   (cell: unknown): PasswordCellData => {
     if (
       !isRecord(cell) ||
-      (cell.type !== "password" && cell.type !== "mfa-key") ||
+      (cell.type !== "password" &&
+        cell.type !== "mfa-key" &&
+        cell.type !== "passkey") ||
       typeof cell.value !== "string"
     )
       throw new ImportError(`${at} has a damaged password.`);
+    if (cell.type === "passkey") {
+      const passkey = decodePasskey(cell.value);
+      if (passkey == null)
+        throw new ImportError(`${at} has a damaged passkey.`);
+      return passkeyCell(passkey);
+    }
     return { type: cell.type, value: cell.value };
   };
 

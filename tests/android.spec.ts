@@ -7,11 +7,20 @@ import {
 } from "@playwright/test";
 import { execFileSync } from "node:child_process";
 import path from "node:path";
+import {
+  verifyAuthenticationResponse,
+  verifyRegistrationResponse,
+  type AuthenticationResponseJSON,
+  type RegistrationResponseJSON,
+  type WebAuthnCredential,
+} from "@simplewebauthn/server";
 
 /**
  * The Android app on an emulator (skipped without one): setting up the
- * server, biometric unlock with the Keystore, and autofill in another app
- * (android/demo). The emulator needs a screen lock and an enrolled
+ * server, biometric unlock with the Keystore, autofill in another app
+ * (android/demo), and passkeys through Credential Manager (the demo app acts
+ * as a browser showing https://demo.example, which debug builds of Passman
+ * allow apps signed with their key to do). The emulator needs a screen lock and an enrolled
  * fingerprint, which `adb emu finger touch 1` then presents. The server is
  * reached as 10.0.2.2, the emulator's alias for this computer.
  *
@@ -24,6 +33,8 @@ const PASSWORD = "correct horse";
 const APP = "com.firaxite.passman";
 const DEMO = "com.firaxite.passmandemo";
 const RFC_KEY = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+const PROVIDER = `${APP}/${APP}.passkey.PassmanCredentialService`;
+const DEMO_ORIGIN = "https://demo.example";
 
 const adb = path.join(
   process.env.ANDROID_HOME ??
@@ -66,7 +77,64 @@ async function chooseFill(field: string, other: string): Promise<void> {
   await device.tap({ text: "Fill with Passman" });
 }
 
+/** Taps the middle of what `selector` finds, with adb: device.tap waits for
+ *  the screen to be idle, which Credential Manager's sheet never is. */
+async function tapCenter(selector: Parameters<AndroidDevice["info"]>[0]) {
+  await device.wait(selector);
+  const { bounds } = await device.info(selector);
+  const x = Math.round(bounds.x + bounds.width / 2);
+  const y = Math.round(bounds.y + bounds.height / 2);
+  await device.shell(`input tap ${x} ${y}`);
+}
+
+/** Taps `button` in the demo app's passkey screen, and picks Passman in
+ *  Credential Manager's sheet. */
+async function passkeyRequest(button: string, extras = ""): Promise<void> {
+  await device.shell(`am start -S -W -n ${DEMO}/.PasskeyActivity ${extras}`);
+  await tapCenter(res(button, DEMO));
+  await tapCenter({ text: "Continue" });
+}
+
+/** What the demo app got back: the client data (as a browser made it), the
+ *  challenge and the response, or "Error: …". */
+async function passkeyResult(): Promise<string> {
+  let text = "";
+  await expect
+    .poll(async () => {
+      try {
+        text = (await device.info(res("passkey_result", DEMO))).text;
+      } catch {
+        // Passman's screen is still in front
+      }
+      return text;
+    })
+    .not.toBe("");
+  return text;
+}
+
+interface DemoResult<R> {
+  clientDataJSON: string;
+  challenge: string;
+  response: R;
+}
+
+/** The response with the client data the demo app made, as a browser puts
+ *  its own in. */
+function asBrowserSends<
+  R extends RegistrationResponseJSON | AuthenticationResponseJSON,
+>(result: DemoResult<R>): R {
+  return {
+    ...result.response,
+    response: {
+      ...result.response.response,
+      clientDataJSON: result.clientDataJSON,
+    },
+  };
+}
+
 test.describe.serial("Android app", () => {
+  let credential: WebAuthnCredential;
+
   test.setTimeout(180_000);
 
   test.beforeAll(async ({ browser }) => {
@@ -86,6 +154,11 @@ test.describe.serial("Android app", () => {
     await device.shell(`pm clear ${APP}`);
     await device.shell(
       `settings put secure autofill_service ${APP}/.autofill.PassmanAutofillService`,
+    );
+    // Passman alone, so Credential Manager's sheet offers only it
+    await device.shell(`settings put secure credential_service ${PROVIDER}`);
+    await device.shell(
+      `settings put secure credential_service_primary ${PROVIDER}`,
     );
 
     // an account with a login that has an MFA key
@@ -243,5 +316,109 @@ test.describe.serial("Android app", () => {
     await expect(logins).toContainText("bob");
     await expect(logins).toContainText(`android://`);
     await expect(logins).toContainText(`@${DEMO}/`);
+  });
+
+  test("saves a passkey a page registers", async () => {
+    await passkeyRequest("create_passkey");
+    await touchFingerprint("Unlock Passman");
+    const page = await appPage("autofill.html");
+    await expect(page.locator("[name='target']")).toHaveText(
+      "Save a passkey for demo.example",
+    );
+    // the login imported for demo.example and alice
+    await expect(page.locator("[name='save-summary']")).toHaveText(
+      "Save a passkey for alice on demo.example, with the login “Demo”?",
+    );
+    await page.click("button[name='save']");
+
+    const result = JSON.parse(
+      await passkeyResult(),
+    ) as DemoResult<RegistrationResponseJSON>;
+    expect(result.response.clientExtensionResults).toEqual({
+      credProps: { rk: true },
+    });
+    const verification = await verifyRegistrationResponse({
+      response: asBrowserSends(result),
+      expectedChallenge: result.challenge,
+      expectedOrigin: DEMO_ORIGIN,
+      expectedRPID: "demo.example",
+      requireUserVerification: true,
+    });
+    expect(verification.verified).toBe(true);
+    expect(verification.registrationInfo!.credentialBackedUp).toBe(true);
+    credential = verification.registrationInfo!.credential;
+  });
+
+  test("signs in to the page with it", async () => {
+    await passkeyRequest("sign_in_passkey");
+    await touchFingerprint("Unlock Passman");
+    const page = await appPage("autofill.html");
+    await expect(page.locator("[name='list-title']")).toHaveText(
+      "Passkeys for demo.example",
+    );
+    const item = page.locator("ul[name='logins'] .af-login");
+    await expect(item).toHaveCount(1);
+    await expect(item).toContainText("Demo");
+    await expect(item).toContainText("alice");
+    await item.locator("button:has-text('Sign in')").click();
+
+    const result = JSON.parse(
+      await passkeyResult(),
+    ) as DemoResult<AuthenticationResponseJSON>;
+    expect(result.response.id).toBe(credential.id);
+    expect(
+      Buffer.from(result.response.response.userHandle!, "base64url").toString(),
+    ).toBe("alice-id");
+    const verification = await verifyAuthenticationResponse({
+      response: asBrowserSends(result),
+      expectedChallenge: result.challenge,
+      expectedOrigin: DEMO_ORIGIN,
+      expectedRPID: "demo.example",
+      credential,
+      requireUserVerification: true,
+    });
+    expect(verification.verified).toBe(true);
+  });
+
+  test("tells the page it already has the passkey", async () => {
+    await passkeyRequest("create_passkey", `--es exclude ${credential.id}`);
+    await touchFingerprint("Unlock Passman");
+    const page = await appPage("autofill.html");
+    await expect(page.locator("[name='save-summary']")).toHaveText(
+      "alice already has a passkey for demo.example in Passman (in “Demo”).",
+    );
+    await expect(page.locator("form[name='save-login']")).toBeHidden();
+    await page.click("button[name='close']");
+    expect(await passkeyResult()).toMatch(/^Error: .*INVALID_STATE_ERROR/);
+  });
+
+  test("refuses an app the site doesn't list as its own", async () => {
+    // as an app, not a browser: demo.example (which doesn't exist) would
+    // have to list it in its Digital Asset Links
+    await passkeyRequest("sign_in_app");
+    const page = await appPage("autofill.html");
+    await expect(page.locator("#status")).toHaveText(
+      `demo.example doesn't list Passman Demo (${DEMO}) as its app, so Passman Demo can't use its passkeys.`,
+    );
+    // nothing was unlocked
+    await expect(page.locator("form[name='unlock']")).toBeHidden();
+    await page.click("button[name='close']");
+    expect(await passkeyResult()).toMatch(/^Error: .*SECURITY_ERROR/);
+  });
+
+  test("shows the passkey in the vault", async ({ page: web }) => {
+    await web.goto(`${SERVER}/?server_pass=test`);
+    await web.fill("#login-username", username);
+    await web.fill("#login-password", PASSWORD);
+    await web.click("#login input[name='submit']");
+    const table = web.locator(
+      ".pm-card:has(.pm-card-name:text-is('Imported from logins.csv'))",
+    );
+    await expect(table.locator(".pm-passkey")).toHaveText(
+      "Passkey for demo.example",
+    );
+    await expect(table.locator(".pm-passkey-user")).toHaveText("alice");
+    // its key isn't anywhere on the page
+    expect(await table.innerText()).not.toContain("credentialId");
   });
 });

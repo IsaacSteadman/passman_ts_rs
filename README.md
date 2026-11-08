@@ -134,6 +134,17 @@ address.
   so a lookalike app gets nothing. Linking an existing login to an app asks
   first, saying whether the login's site lists the app as its own (Digital
   Asset Links). After a form is sent, Passman offers to save what was typed.
+- **Passkeys (Android 14 and later).** Passman can be a Credential Manager
+  provider ("Passwords, passkeys & accounts" in the settings): it saves the
+  passkeys sites and apps register in the vault, and signs in with them (see
+  [Passkeys](#passkeys)). As with autofill, it's offered as one entry
+  ("Passkey from Passman") and the vault is unlocked on Passman's own screen.
+  A page's passkeys are only used by known browsers, for pages on the
+  passkey's domain, and the browser's client data is only signed for them;
+  for any other app Passman makes the client data itself (with the app's
+  `android:apk-key-hash:` origin), and only uses the passkeys of sites that
+  list the app as their own in their Digital Asset Links
+  (`android/…/passkey/`).
 - **The screen.** No screenshots or screen recording of Passman, a blank
   thumbnail in recent apps, and no other app's windows over it. Keyboards
   are asked not to learn from what's typed.
@@ -146,7 +157,69 @@ address.
 one). It needs a screen lock and an enrolled fingerprint, which the tests
 present with `adb emu finger touch 1`, and the server on this computer
 (reached as `10.0.2.2:8080`). `android/demo` is a separate app with a login
-form for trying autofill.
+form for trying autofill, and a screen that registers and uses a passkey for
+`https://demo.example` through Credential Manager, as a browser would: debug
+builds of Passman take apps signed with their own key for browsers (release
+builds never do). The tests make Passman the only Credential Manager provider
+(`settings put secure credential_service …`).
+
+## Passkeys
+
+Passkeys are kept in the vault, in password columns next to the login's
+password: a cell `{"type": "passkey", "value": …}` whose value is the passkey
+as JSON, with the fields of FIDO's Credential Exchange Format (`credentialId`,
+`rpId`, `username`, `userDisplayName`, `userHandle`, and `key`, the PKCS#8
+private key). So they're encrypted, synced, shared, merged, kept in the
+history and exported like every other secret. The web app shows which site
+and account a passkey is for, never its key; a passkey can't be typed or
+copied, only removed (by making the cell a password again; the history keeps
+it).
+
+Passman is the authenticator (`frontend/passkeys.ts`): it makes P-256 (ES256)
+keys, which every site that takes passkeys accepts, with "none" attestation
+and no AAGUID. Passkeys are flagged as synced (backed up) and keep no
+signature counter, so signing in never changes the vault: it works offline
+and from read-only shared vaults. Everything about who asks and what's signed
+(the client data and its origin) is the platform's job, so the same code
+works wherever the platform hands over a site's domain and the hash of the
+client data. A new passkey goes in the login for the site with the same
+username, replaces the passkey for the same account (as WebAuthn says), or
+gets a row of its own; it's saved before the site gets it.
+
+## iOS
+
+There is no iOS app yet, and an iOS passkey provider has to come inside one
+(an AutoFill Credential Provider extension, iOS 17 or later), so iOS can't use
+Passman's passkeys today. What's ready for it:
+
+- **The vault format and the authenticator** are shared: an iOS extension
+  stores and uses the same passkeys, synced with Android and the web app.
+- **The authenticator matches iOS's API.** iOS checks who's asking itself
+  (associated domains, Safari) and gives the provider a domain and the hash
+  of the client data, which is what `createPasskey` and `assertPasskey` take;
+  what they return is what `ASPasskeyRegistrationCredential` (credential id,
+  attestation object) and `ASPasskeyAssertionCredential` (authenticator data,
+  signature, user handle, credential id) need.
+- **The passkey screen** (`android/web/autofill.html`) is platform-neutral: it
+  asks the app for the request (`autofillContext`: mode `passkey-create` or
+  `passkey-get`, the domain, the account, accepted algorithms, the
+  credentials the site already has or accepts, the client data hash) and
+  answers with `passkeyRegistration`, `passkeyAssertion` or `passkeyError`.
+  An extension's view controller would fill these in from
+  `ASPasskeyCredentialRequest` (`prepareInterface(forPasskeyRegistration:)`)
+  and `ASPasskeyCredentialRequestParameters`
+  (`prepareCredentialList(for:requestParameters:)`), and offer no
+  credentials without the user (`provideCredentialWithoutUserInteraction`),
+  as the vault is locked.
+
+What's left needs a Mac with Xcode and an Apple developer account (for the
+AutoFill Credential Provider entitlement and an App Group): the app and its
+extension hosting the pages in a `WKWebView`, with the native parts the
+Android app has (requests to the server with optional pinning, biometric
+unlock with a Secure Enclave key, the screen and clipboard protections), and
+the device's remembered accounts and cached vaults moved out of the web
+view's IndexedDB into the App Group's container, as an extension can't see
+the app's web view storage.
 
 ## Shared vaults
 

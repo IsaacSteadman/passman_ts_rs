@@ -2,4 +2,7 @@
 <resources>
     <string name="app_name">Passman</string>
     <string name="autofill_fill">Fill with Passman</string>
+    <string name="passkey_entry">Passkey from Passman</string>
+    <string name="passkey_entry_detail">Unlock Passman to choose</string>
+    <string name="passkey_save">Saved in your vault</string>
 </resources>

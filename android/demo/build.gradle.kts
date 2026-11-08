@@ -1,4 +1,5 @@
-// A login form in a separate app, for trying (and testing) autofill
+// A login form in a separate app, for trying (and testing) autofill, and a
+// page's passkeys through Credential Manager
 plugins {
     id("com.android.application")
 }
@@ -19,4 +20,8 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+}
+
+dependencies {
+    implementation("androidx.credentials:credentials:1.6.0")
 }

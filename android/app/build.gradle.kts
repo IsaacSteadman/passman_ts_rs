@@ -56,5 +56,6 @@ android {
 }
 
 dependencies {
+    implementation("androidx.credentials:credentials:1.6.0")
     implementation("androidx.webkit:webkit:1.15.0")
 }

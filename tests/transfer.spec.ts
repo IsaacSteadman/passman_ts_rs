@@ -6,6 +6,7 @@ import {
   type Response,
 } from "@playwright/test";
 import { readFile } from "node:fs/promises";
+import { createPasskey, encodePasskey } from "../frontend/passkeys";
 
 /** Import & Export: backups, unencrypted exports and CSV files from other
  *  password managers. Each test registers its own users. */
@@ -280,6 +281,79 @@ test.describe("Import & Export", () => {
     // afterwards, hiding the app locks it again
     await setVisibility(page, "hidden");
     await expect(page.locator("#content")).toBeHidden();
+  });
+
+  test("passkeys in an export are kept, shown and never typed", async ({
+    page,
+  }) => {
+    const { passkey } = await createPasskey({
+      rpId: "example.com",
+      user: { id: "dXNlci0x", name: "alice", displayName: "Alice" },
+      clientDataHash: new Uint8Array(32),
+    });
+    const exported = (value: string) =>
+      JSON.stringify({
+        format: "passman-export",
+        version: 1,
+        tables: [
+          {
+            name: "Logins",
+            columns: [
+              {
+                label: "Site",
+                type: "link",
+                data: [{ url: "https://example.com" }],
+              },
+              { label: "Username", type: "textarea", data: ["alice"] },
+              {
+                label: "Passkey",
+                type: "password",
+                data: [{ type: "passkey", value }],
+              },
+            ],
+          },
+        ],
+      });
+    await registerAndLogin(page, uniqueUsername());
+    await chooseFile(
+      page,
+      "damaged.json",
+      exported(encodePasskey({ ...passkey, rpId: "" })),
+    );
+    await expect(importStatus(page)).toHaveText(
+      "Table 1, column 3 has a damaged passkey.",
+    );
+    await chooseFile(page, "passkeys.json", exported(encodePasskey(passkey)));
+    await confirmImport(page);
+
+    // Site, Username, Passkey
+    const cell = page.locator("td.pm-td-data").nth(2);
+    await expect(cell.locator(".pm-passkey")).toHaveText(
+      "Passkey for example.com",
+    );
+    await expect(cell.locator(".pm-passkey-user")).toHaveText("alice");
+    await expect(cell.locator("button")).toHaveCount(0);
+
+    // editing shows no key, and leaves the passkey as it is
+    await cell.focus();
+    await cell.press("Enter");
+    await expect(cell.locator("select")).toHaveValue("passkey");
+    await expect(cell.locator("input")).toBeHidden();
+    await cell.locator("select").press("Escape");
+    await expect(cell.locator(".pm-passkey")).toHaveText(
+      "Passkey for example.com",
+    );
+
+    // it can become a password instead
+    await cell.focus();
+    await cell.press("Enter");
+    await cell.locator("select").selectOption("password");
+    await saved(page, async () => {
+      await cell.locator("input").fill("hunter2");
+      await cell.locator("input").press("Enter");
+    });
+    await expect(cell).toContainText("Password:");
+    await expect(page.locator(".pm-passkey")).toHaveCount(0);
   });
 
   test("files that aren't exports are refused", async ({ page }) => {

@@ -1,8 +1,14 @@
 import { OTP_PERIOD_SECONDS, generateOtp, otpSecondsRemaining } from "./mfa";
+import { decodePasskey } from "./passkeys";
 
 // ── Data model ────────────────────────────────────────────────────────────────
 
-export type PasswordCellData = { type: "mfa-key" | "password"; value: string };
+/** A password, an MFA key, or a passkey (its value is the passkey as JSON,
+ *  see passkeys.ts; only made by the apps, never typed). */
+export type PasswordCellData = {
+  type: "mfa-key" | "password" | "passkey";
+  value: string;
+};
 export type LinkCellData = { url: string; text?: string };
 export type CellValue = string | LinkCellData | PasswordCellData;
 
@@ -359,16 +365,26 @@ function renderPasswordEdit(td: HTMLTableCellElement, data: PasswordCellData) {
   optMfa.value = "mfa-key";
   optMfa.text = "MFA Key";
   select.append(optPassword, optMfa);
+  // a passkey can't be typed: it stays as it is, or the cell becomes a
+  // password or MFA key instead (and the passkey is in the history)
+  const passkey = data.type === "passkey";
+  if (passkey) {
+    const optPasskey = document.createElement("option");
+    optPasskey.value = "passkey";
+    optPasskey.text = "Passkey";
+    select.prepend(optPasskey);
+  }
   select.value = data.type;
 
   const input = document.createElement("input");
   input.type = data.type === "mfa-key" ? "text" : "password";
-  input.value = data.value;
+  input.value = passkey ? "" : data.value;
 
   const errorSpan = document.createElement("span");
   errorSpan.className = "pm-field-error";
 
   function updateValidation() {
+    input.hidden = select.value === "passkey";
     if (select.value === "mfa-key") {
       input.type = "text";
       errorSpan.textContent = validateMfaKey(input.value) ?? "";
@@ -414,6 +430,8 @@ function unRenderColCellEdit(
   } else if (col.type === "password") {
     const select = td.getElementsByTagName("select")[0];
     const input = td.getElementsByTagName("input")[0];
+    // a passkey left as it is is kept
+    if (select.value === "passkey") return;
     col.data[rowIndex] = {
       type: select.value as "password" | "mfa-key",
       value: input.value,
@@ -481,6 +499,10 @@ function renderPassword(td: HTMLTableCellElement, data: PasswordCellData) {
     renderMfaKey(td, data.value);
     return;
   }
+  if (data.type === "passkey") {
+    renderPasskey(td, data.value);
+    return;
+  }
   const span = document.createElement("span");
   span.textContent = `Password: ${maskSecret(data.value)}`;
   span.style.fontFamily = "monospace";
@@ -490,6 +512,31 @@ function renderPassword(td: HTMLTableCellElement, data: PasswordCellData) {
     flashCopied(copyBtn);
   });
   td.append(span, " ", copyBtn);
+}
+
+/** A passkey: which site and account it's for; its key is never shown. */
+function renderPasskey(td: HTMLTableCellElement, value: string) {
+  const passkey = decodePasskey(value);
+  const span = document.createElement("span");
+  span.className = "pm-passkey";
+  if (passkey == null) {
+    span.textContent = "Passkey (damaged)";
+    td.append(span);
+    return;
+  }
+  span.textContent = `Passkey for ${passkey.rpId}`;
+  const account = passkey.username || passkey.userDisplayName;
+  span.title = [
+    `Signs in to ${passkey.rpId}${account ? ` as ${account}` : ""}`,
+    `Created ${new Date(passkey.created).toLocaleString()}`,
+  ].join("\n");
+  td.append(span);
+  if (account) {
+    const who = document.createElement("span");
+    who.className = "pm-passkey-user";
+    who.textContent = account;
+    td.append(" ", who);
+  }
 }
 
 function maskSecret(value: string): string {
@@ -648,13 +695,18 @@ function makeCellEditable(
       renderColCellEdit(td, col, rowIndex);
 
       // Focus the right element.
-      // Password: skip the <select>, focus the first <input>.
+      // Password: skip the <select>, focus the first <input> (the <select>
+      // for a passkey, which has no input).
       if (col.type === "textarea") {
         (td.querySelector("textarea") as HTMLElement | null)?.focus();
       } else if (col.type === "link") {
         (td.querySelector("input") as HTMLElement | null)?.focus();
       } else {
-        (td.querySelectorAll("input")[0] as HTMLElement | undefined)?.focus();
+        const input = td.querySelector("input");
+        (input == null || input.hidden
+          ? td.querySelector("select")
+          : input
+        )?.focus();
       }
 
       // refocusTd=true: Enter key committed — keep cell selected for keyboard nav.
