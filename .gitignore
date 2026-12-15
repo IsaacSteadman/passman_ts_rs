@@ -10,3 +10,4 @@ policies.json
 .patched-crates
 dist-extension
 /deploy/deploy.json
+__pycache__
