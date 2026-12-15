@@ -1,0 +1,14 @@
+{
+  "environments": {
+    "production": {
+      "domain": "pm.example.com",
+      "certificate": "/etc/letsencrypt/live/example.com/fullchain.pem",
+      "certificateKey": "/etc/letsencrypt/live/example.com/privkey.pem"
+    },
+    "staging": {
+      "domain": "pm.staging.example.com",
+      "certificate": "/etc/letsencrypt/live/pm.staging.example.com/fullchain.pem",
+      "certificateKey": "/etc/letsencrypt/live/pm.staging.example.com/privkey.pem"
+    }
+  }
+}

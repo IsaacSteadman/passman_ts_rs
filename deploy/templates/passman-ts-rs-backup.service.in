@@ -1,0 +1,34 @@
+# Daily backups of Passman's data. Written by passman-deploy from
+# deploy/templates/passman-ts-rs-backup.service.in.
+[Unit]
+Description=Back up Passman's data
+
+[Service]
+Type=oneshot
+ExecStart=@@SBIN@@ backup
+Nice=10
+IOSchedulingClass=idle
+UMask=0077
+# reads the services' data directories (owned by their users) and writes
+# only to the backup directory
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=@@BACKUPS@@
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectHostname=yes
+ProtectClock=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service

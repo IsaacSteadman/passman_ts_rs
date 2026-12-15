@@ -1,0 +1,120 @@
+# Deploying
+
+`passman-deploy` runs passman_ts_rs on one Linux host with systemd and nginx:
+a **staging** service that releases go to first, and a **production** service
+that a release is promoted to once it works on staging. What's specific to a
+host (domains, certificates, ports) is in a `deploy.json` that isn't in git
+(see `deploy.example.json`); each environment's server access password is
+made at install and kept in its data directory.
+
+## Layout
+
+| What                         | Where                                                                                  |
+| ---------------------------- | -------------------------------------------------------------------------------------- |
+| releases (root-owned)        | `/opt/passman-ts-rs/releases/<commit>-<time>/`, with `production` and `staging` links   |
+| data (each env's own user)   | `/var/lib/passman-ts-rs[-staging]/versions/<time>-<release>/`, `current` links to one   |
+| config of the tool           | `/etc/passman-ts-rs/deploy.json` (root, 0600)                                           |
+| backups                      | `/var/backups/passman-ts-rs/<env>/<env>-<time>.tar.zst` (root, 0700)                    |
+| units                        | `passman-ts-rs.service`, `passman-ts-rs-staging.service`, `passman-ts-rs-backup.timer` |
+| nginx                        | `/etc/nginx/conf.d/passman-ts-rs[-staging].conf`                                        |
+| the tool                     | `/usr/local/sbin/passman-deploy` (→ `/usr/local/lib/passman-ts-rs/`)                    |
+
+A data directory holds `config.json`, `policies.json` and `server_data/`.
+
+## Hardening
+
+- **Its own users.** Each environment's service runs as a system user of its
+  own (`passman-ts-rs`, `passman-ts-rs-staging`), owning only its data
+  directory (0700, files 0600). The code is root-owned and read-only to them.
+- **systemd sandboxing.** No capabilities, no new privileges, a read-only
+  system with only the data directory writable, no access to home
+  directories, the other environment's data, the backups or the tool's
+  config, private /tmp, devices, IPC and users, a system call filter, no
+  W+X memory, IPv4/IPv6/Unix sockets only, and 1 GiB of memory at most
+  (`systemd-analyze security passman-ts-rs` rates it 1.1, "OK").
+- **nginx.** TLS 1.3 only, with X25519MLKEM768 (hybrid post-quantum) key
+  exchange preferred; HSTS (redirecting plain HTTP is left to the host's
+  catch-all port 80 server, as a port 80 server here would become the
+  default for every host); only static files
+  compressed (not API responses, against BREACH). The server listens on
+  127.0.0.1 only and takes the client's address from `X-Real-IP` for rate
+  limiting.
+- **No secrets in logs.** Credentials only travel in headers and bodies.
+  nginx's access log leaves out query strings (which hold usernames); the
+  server logs errors, not requests, to the journal.
+- **Backups.** Every deploy, promote, rollback and seed makes a new data
+  version from a copy of the current one, so earlier data is kept as it
+  was (the last 10 for production, 5 for staging). A timer also archives
+  each environment's data daily at about 03:30 (30 kept for production, 7
+  for staging). They're on the same disk: copy `/var/backups/passman-ts-rs`
+  elsewhere too.
+
+## First time
+
+1. DNS records for both domains, pointing at the host, and certificates that
+   cover them (a wildcard certificate covers one level: `*.example.com`
+   covers `pm.example.com`, not `pm.staging.example.com`). With certbot and
+   Cloudflare DNS, for example:
+
+   ```sh
+   sudo certbot certonly --dns-cloudflare \
+       --dns-cloudflare-credentials /etc/letsencrypt/cloudflare.ini \
+       -d pm.staging.example.com
+   ```
+
+   An environment whose certificate doesn't cover its domain isn't added to
+   nginx (the rest of the install goes ahead); run `install` again once it
+   does.
+
+2. Copy `deploy/deploy.example.json` to `deploy/deploy.json` and fill it in.
+   Each environment needs `domain`, `certificate` and `certificateKey`;
+   optional: `port` (3060 and 13060), `unit` and `user` (`passman-ts-rs`,
+   `passman-ts-rs-staging`), `pushContact` (`https://<domain>`, the contact
+   push services are given; `""` turns notifications off), `allow` (IP
+   ranges allowed in nginx; everyone if empty), `nginxConf`,
+   `keepDataVersions`, `keepBackups`.
+
+3. Build a release, then install from it and deploy it to staging:
+
+   ```sh
+   scripts/release.sh            # prints target/bundles/passman-ts-rs-<commit>
+   B=target/bundles/passman-ts-rs-<commit>
+   sudo $B/deploy/passman-deploy install --config deploy/deploy.json
+   sudo passman-deploy deploy staging $B
+   sudo passman-deploy show-password staging   # to create accounts
+   ```
+
+4. Try staging, then `sudo passman-deploy promote`.
+
+## Releases
+
+```sh
+git commit …; scripts/release.sh
+sudo passman-deploy deploy staging target/bundles/passman-ts-rs-<commit>
+# try it at the staging domain, then
+sudo passman-deploy promote
+```
+
+`deploy` and `promote` stop the service, copy its data into a new version,
+switch to the release and wait up to 30 seconds for it to answer; if it
+doesn't, they switch back to the previous release and data (the failed run's
+data is kept as `<version>.failed`) and say why (from the journal).
+
+- `sudo passman-deploy status`: what runs where, earlier releases, backups.
+- `sudo passman-deploy rollback production`: the previous release, with
+  the current data. `--data` also goes back to the data as it was before the
+  last deploy (what changed since is kept in the newer version).
+- `sudo passman-deploy seed-staging --yes`: gives staging a copy of
+  production's accounts, vaults and policies (keeping staging's own config,
+  server access password and push key), to try a release on real data.
+  Vaults are encrypted in the browser, so the server never sees what's in
+  them either way.
+- `sudo passman-deploy backup`: archive now (what the timer runs).
+
+When `deploy/` changes (the tool or its templates), run `install` from the
+new release (`sudo $B/deploy/passman-deploy install`) to update the tool,
+units and nginx configuration; it restarts the services.
+
+To restore a backup: stop the service, unpack the archive into a new
+directory under `versions/` (owned by the service's user, 0700), point
+`current` at it, and start the service.

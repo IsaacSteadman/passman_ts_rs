@@ -1,0 +1,776 @@
+#!/usr/bin/env -S python3 -I
+"""Deploys passman_ts_rs on one host: a staging and a production service
+behind nginx, each with its own system user and data directory. Run as root.
+
+  passman-deploy install [--config FILE]   set up (or update) users, dirs,
+                                           units, nginx and this tool
+  passman-deploy deploy staging BUNDLE     put a release on staging
+  passman-deploy promote                   put staging's release on production
+  passman-deploy rollback ENV [--data]     go back to the previous release
+                                           (--data: and to its data)
+  passman-deploy status
+  passman-deploy backup [ENV...]           what the daily timer runs
+  passman-deploy seed-staging --yes        copy production's data to staging
+  passman-deploy show-password ENV         print the server access password
+
+BUNDLE is a directory made by scripts/release.sh. Every deploy stops the
+service, copies its data into a new version (the old one is kept, as PassManJs
+deployments keep theirs), switches to the release and checks it answers; if it
+doesn't, it goes back to the previous release and data. See deploy/README.md.
+"""
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import secrets
+import shutil
+import stat
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+OPT = Path("/opt/passman-ts-rs")
+RELEASES = OPT / "releases"
+STATE_FILE = OPT / "state.json"
+LOCK_FILE = OPT / ".lock"
+ETC = Path("/etc/passman-ts-rs")
+CONFIG_FILE = ETC / "deploy.json"
+LIB = Path("/usr/local/lib/passman-ts-rs")
+SBIN_LINK = Path("/usr/local/sbin/passman-deploy")
+BACKUPS = Path("/var/backups/passman-ts-rs")
+SYSTEMD_DIR = Path("/etc/systemd/system")
+SYSUSERS_FILE = Path("/etc/sysusers.d/passman-ts-rs.conf")
+BACKUP_UNIT = "passman-ts-rs-backup"
+ENVS = ("production", "staging")
+HISTORY_KEPT = 10
+HEALTH_SECS = 30
+
+DEFAULTS = {
+    "production": {
+        "unit": "passman-ts-rs",
+        "port": 3060,
+        "keepDataVersions": 10,
+        "keepBackups": 30,
+    },
+    "staging": {
+        "unit": "passman-ts-rs-staging",
+        "port": 13060,
+        "keepDataVersions": 5,
+        "keepBackups": 7,
+    },
+}
+ENV_KEYS = {
+    "domain",
+    "certificate",
+    "certificateKey",
+    "unit",
+    "user",
+    "port",
+    "pushContact",
+    "allow",
+    "nginxConf",
+    "keepDataVersions",
+    "keepBackups",
+}
+
+
+class Fail(Exception):
+    pass
+
+
+def say(text):
+    print(text, flush=True)
+
+
+def warn(text):
+    print(f"warning: {text}", file=sys.stderr, flush=True)
+
+
+def run(*args, check=True, capture=False):
+    result = subprocess.run(
+        [str(a) for a in args],
+        check=False,
+        text=True,
+        stdout=subprocess.PIPE if capture else None,
+        stderr=subprocess.STDOUT if capture else None,
+    )
+    if check and result.returncode != 0:
+        output = f":\n{result.stdout}" if capture and result.stdout else ""
+        raise Fail(f"{' '.join(map(str, args))} failed ({result.returncode}){output}")
+    return result
+
+
+def now_id():
+    return time.strftime("%Y%m%dT%H%M%S", time.gmtime())
+
+
+# ── Configuration ────────────────────────────────────────────────────────────
+
+DOMAIN = re.compile(r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
+NAME = re.compile(r"^[a-z][a-z0-9-]{0,30}$")
+CIDR = re.compile(r"^[0-9a-fA-F:.]+(/[0-9]{1,3})?$")
+
+
+def check_config(raw):
+    if not isinstance(raw, dict) or not isinstance(raw.get("environments"), dict):
+        raise Fail('the config needs "environments": {"production": …, "staging": …}')
+    unknown = set(raw) - {"environments"}
+    if unknown:
+        raise Fail(f"unknown config keys: {', '.join(sorted(unknown))}")
+    envs = {}
+    for env in ENVS:
+        given = raw["environments"].get(env)
+        if not isinstance(given, dict):
+            raise Fail(f"the config has no {env} environment")
+        unknown = set(given) - ENV_KEYS
+        if unknown:
+            raise Fail(f"unknown keys in {env}: {', '.join(sorted(unknown))}")
+        c = {**DEFAULTS[env], **given}
+        for key in ("domain", "certificate", "certificateKey"):
+            if not isinstance(c.get(key), str) or not c[key]:
+                raise Fail(f"{env}.{key} is required")
+        if not DOMAIN.match(c["domain"]):
+            raise Fail(f"{env}.domain isn't a domain name")
+        c.setdefault("user", c["unit"])
+        for key in ("unit", "user"):
+            if not isinstance(c[key], str) or not NAME.match(c[key]):
+                raise Fail(f"{env}.{key} must be lowercase letters, digits and dashes")
+        for key in ("certificate", "certificateKey"):
+            if not c[key].startswith("/"):
+                raise Fail(f"{env}.{key} must be an absolute path")
+        c.setdefault("nginxConf", f"/etc/nginx/conf.d/{c['unit']}.conf")
+        if not str(c["nginxConf"]).startswith("/") or not str(c["nginxConf"]).endswith(".conf"):
+            raise Fail(f"{env}.nginxConf must be an absolute path ending in .conf")
+        if not isinstance(c["port"], int) or not 1024 <= c["port"] <= 65535:
+            raise Fail(f"{env}.port must be a number from 1024 to 65535")
+        for key in ("keepDataVersions", "keepBackups"):
+            if not isinstance(c[key], int) or not 2 <= c[key] <= 1000:
+                raise Fail(f"{env}.{key} must be a number from 2 to 1000")
+        c.setdefault("pushContact", f"https://{c['domain']}")
+        contact = c["pushContact"]
+        if not isinstance(contact, str) or (
+            contact and not re.match(r"^(mailto:[^\s@]+@[^\s@]+|https://[^\s]+)$", contact)
+        ):
+            raise Fail(f'{env}.pushContact must be "mailto:…", "https://…" or "" (no push)')
+        c.setdefault("allow", [])
+        if not isinstance(c["allow"], list) or not all(
+            isinstance(a, str) and CIDR.match(a) for a in c["allow"]
+        ):
+            raise Fail(f"{env}.allow must be a list of IP addresses or CIDR ranges")
+        envs[env] = c
+    a, b = envs["production"], envs["staging"]
+    for key in ("unit", "user", "port", "domain", "nginxConf"):
+        if a[key] == b[key]:
+            raise Fail(f"production and staging need different {key}s")
+    return envs
+
+
+def load_config():
+    if not CONFIG_FILE.exists():
+        raise Fail(f"{CONFIG_FILE} is missing: run install --config FILE first")
+    return check_config(json.loads(CONFIG_FILE.read_text()))
+
+
+def state_dir(c):
+    return Path("/var/lib") / c["unit"]
+
+
+def release_link(env):
+    return OPT / env
+
+
+# ── State ────────────────────────────────────────────────────────────────────
+
+
+def load_state():
+    if STATE_FILE.exists():
+        state = json.loads(STATE_FILE.read_text())
+    else:
+        state = {}
+    for env in ENVS:
+        state.setdefault(env, [])
+    return state
+
+
+def save_state(state):
+    write_file(STATE_FILE, json.dumps(state, indent=2) + "\n", 0o644)
+
+
+def current(state, env):
+    return state[env][-1] if state[env] else None
+
+
+class Lock:
+    def __enter__(self):
+        self.fd = os.open(LOCK_FILE, os.O_RDONLY)
+        try:
+            fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            say("waiting for another passman-deploy to finish…")
+            fcntl.flock(self.fd, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        os.close(self.fd)
+
+
+# ── Files ────────────────────────────────────────────────────────────────────
+
+
+def write_file(path, text, mode, owner=None):
+    path = Path(path)
+    tmp = path.with_name(f".{path.name}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        os.fchmod(fd, mode)
+        if owner is not None:
+            shutil.chown(tmp, owner, owner)
+        os.write(fd, text.encode())
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+
+
+def make_dir(path, mode, owner="root"):
+    path = Path(path)
+    path.mkdir(parents=True, exist_ok=True)
+    os.chmod(path, mode)
+    shutil.chown(path, owner, owner)
+
+
+def remove(path):
+    """Removes what's at `path` (a link, file or directory), if anything."""
+    path = Path(path)
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.exists():
+        shutil.rmtree(path)
+
+
+def point(link, target):
+    """Points the symlink `link` at `target`, atomically."""
+    link = Path(link)
+    tmp = link.with_name(f".{link.name}.new")
+    if tmp.is_symlink() or tmp.exists():
+        tmp.unlink()
+    os.symlink(target, tmp)
+    os.replace(tmp, link)
+
+
+def render(template, values):
+    text = template.read_text()
+    for key, value in values.items():
+        text = text.replace(f"@@{key}@@", str(value))
+    left = re.findall(r"@@[A-Z_]+@@", text)
+    if left:
+        raise Fail(f"{template.name}: no value for {', '.join(sorted(set(left)))}")
+    return text
+
+
+def templates_dir():
+    return Path(__file__).resolve().parent / "templates"
+
+
+# ── Units and nginx ──────────────────────────────────────────────────────────
+
+
+def unit_values(env, c, envs):
+    other = envs["staging" if env == "production" else "production"]
+    allow = "".join(f"    allow {a};\n" for a in c["allow"])
+    if allow:
+        allow += "    deny all;\n"
+    return {
+        "ENV": env,
+        "UNIT": c["unit"],
+        "USER": c["user"],
+        "PORT": c["port"],
+        "DOMAIN": c["domain"],
+        "RELEASE": release_link(env),
+        "STATE_DIR": state_dir(c),
+        "OTHER_STATE_DIR": state_dir(other),
+        "BACKUPS": BACKUPS,
+        "CERTIFICATE": c["certificate"],
+        "CERTIFICATE_KEY": c["certificateKey"],
+        "LOG_FORMAT": c["unit"].replace("-", "_"),
+        "ALLOW": allow.rstrip("\n"),
+        "SBIN": SBIN_LINK,
+    }
+
+
+def certificate_ok(c):
+    cert, key = Path(c["certificate"]), Path(c["certificateKey"])
+    if not cert.exists() or not key.exists():
+        return f"{cert} or {key} doesn't exist"
+    # (two runs: with -checkend, OpenSSL ignores -checkhost)
+    host = run("openssl", "x509", "-in", cert, "-noout", "-checkhost", c["domain"],
+               check=False, capture=True)
+    if host.returncode != 0 or "does match" not in host.stdout:
+        return f"{cert} isn't for {c['domain']}"
+    if run("openssl", "x509", "-in", cert, "-noout", "-checkend", "86400",
+           check=False, capture=True).returncode != 0:
+        return f"{cert} has expired (or expires within a day)"
+    return None
+
+
+def install_nginx(envs):
+    """Writes each environment's nginx server, if its certificate covers its
+    domain, and reloads nginx if `nginx -t` passes (else puts back what was
+    there)."""
+    if shutil.which("nginx") is None:
+        warn("nginx isn't installed; skipping its configuration")
+        return
+    template = templates_dir() / "nginx.conf.in"
+    previous = {}
+    written = []
+    for env, c in envs.items():
+        path = Path(c["nginxConf"])
+        problem = certificate_ok(c)
+        if problem:
+            warn(f"not serving {env} at {c['domain']}: {problem} (see deploy/README.md)")
+            continue
+        previous[path] = path.read_text() if path.exists() else None
+        write_file(path, render(template, unit_values(env, c, envs)), 0o644)
+        written.append(f"https://{c['domain']} ({env})")
+    if not written:
+        return
+    test = run("nginx", "-t", check=False, capture=True)
+    if test.returncode != 0:
+        for path, text in previous.items():
+            if text is None:
+                path.unlink(missing_ok=True)
+            else:
+                write_file(path, text, 0o644)
+        raise Fail(f"nginx -t failed, so its configuration was put back:\n{test.stdout}")
+    run("systemctl", "reload", "nginx")
+    for site in written:
+        say(f"nginx serves {site}")
+
+
+def install_units(envs):
+    t = templates_dir()
+    for env, c in envs.items():
+        write_file(
+            SYSTEMD_DIR / f"{c['unit']}.service",
+            render(t / "passman-ts-rs.service.in", unit_values(env, c, envs)),
+            0o644,
+        )
+    values = {"SBIN": SBIN_LINK, "BACKUPS": BACKUPS}
+    for suffix in ("service", "timer"):
+        write_file(
+            SYSTEMD_DIR / f"{BACKUP_UNIT}.{suffix}",
+            render(t / f"{BACKUP_UNIT}.{suffix}.in", values),
+            0o644,
+        )
+    run("systemctl", "daemon-reload")
+    # services are enabled once something is deployed on them
+    run("systemctl", "enable", "--now", f"{BACKUP_UNIT}.timer", capture=True)
+
+
+# ── Data ─────────────────────────────────────────────────────────────────────
+
+
+def initial_config(c):
+    config = {"ServerAccessPassword": secrets.token_urlsafe(32)}
+    if c["pushContact"]:
+        config["PushContact"] = c["pushContact"]
+    return json.dumps(config, indent=2) + "\n"
+
+
+def ensure_data(env, c):
+    """The data directory, and a first data version with a new config.json
+    (a random server access password) and an empty policies.json."""
+    base = state_dir(c)
+    make_dir(base, 0o700, c["user"])
+    make_dir(base / "versions", 0o700, c["user"])
+    if (base / "current").is_symlink():
+        return
+    version = base / "versions" / f"{now_id()}-initial"
+    make_dir(version, 0o700, c["user"])
+    write_file(version / "config.json", initial_config(c), 0o600, c["user"])
+    write_file(version / "policies.json", "{}\n", 0o600, c["user"])
+    point(base / "current", f"versions/{version.name}")
+    say(f"{env}: new data directory with a random server access password "
+        f"(passman-deploy show-password {env})")
+
+
+def current_version(c):
+    link = state_dir(c) / "current"
+    return os.readlink(link).split("/")[-1] if link.is_symlink() else None
+
+
+def copy_version(c, source, name):
+    """Copies data version `source` (all of it, owners kept) to a new one."""
+    versions = state_dir(c) / "versions"
+    target = versions / name
+    tmp = versions / f".{name}.tmp"
+    remove(tmp)
+    run("cp", "-a", "--reflink=auto", versions / source, tmp)
+    os.replace(tmp, target)
+    return name
+
+
+def prune_versions(env, c, state):
+    keep = {e["data"] for e in state[env]}
+    keep.add(current_version(c))
+    versions = state_dir(c) / "versions"
+    for leftover in versions.glob(".*.tmp"):
+        remove(leftover)
+    names = sorted(p.name for p in versions.iterdir() if not p.name.startswith("."))
+    for name in names[: max(0, len(names) - c["keepDataVersions"])]:
+        if name not in keep:
+            shutil.rmtree(versions / name)
+
+
+def prune_releases(state):
+    keep = {e["release"] for env in ENVS for e in state[env]}
+    for leftover in RELEASES.glob(".*.tmp"):
+        remove(leftover)
+    # a release is named <commit>-<when it was added>
+    names = sorted((p.name for p in RELEASES.iterdir() if not p.name.startswith(".")),
+                   key=lambda n: n.rsplit("-", 1)[-1])
+    for name in names[:-3]:
+        if name not in keep:
+            shutil.rmtree(RELEASES / name)
+
+
+# ── Releases ─────────────────────────────────────────────────────────────────
+
+
+def check_bundle(bundle):
+    bundle = Path(bundle).resolve()
+    if not bundle.is_dir():
+        raise Fail(f"{bundle} isn't a directory (make one with scripts/release.sh)")
+    for path in [bundle, *bundle.rglob("*")]:
+        mode = path.lstat().st_mode
+        if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+            raise Fail(f"{path} isn't a plain file or directory")
+    info = (bundle / "RELEASE").read_text() if (bundle / "RELEASE").exists() else ""
+    match = re.search(r"^commit=([0-9a-f]{7,40}(-dirty)?)$", info, re.M)
+    if not match:
+        raise Fail(f"{bundle}/RELEASE has no commit")
+    binary = bundle / "bin" / "passman_ts_rs"
+    if not binary.is_file() or not (bundle / "dist" / "index.html").is_file():
+        raise Fail(f"{bundle} has no bin/passman_ts_rs or dist/index.html")
+    return bundle, match.group(1)
+
+
+def add_release(bundle):
+    bundle, commit = check_bundle(bundle)
+    release = f"{commit}-{now_id()}"
+    tmp = RELEASES / f".{release}.tmp"
+    remove(tmp)
+    shutil.copytree(bundle, tmp, symlinks=True)
+    for path in [tmp, *tmp.rglob("*")]:
+        os.lchown(path, 0, 0)
+        if path.is_dir():
+            os.chmod(path, 0o755)
+        else:
+            executable = path.parent.name == "bin" or path.name == "passman-deploy"
+            os.chmod(path, 0o755 if executable else 0o644)
+    os.replace(tmp, RELEASES / release)
+    return release
+
+
+# ── Switching ────────────────────────────────────────────────────────────────
+
+
+def healthy(c):
+    deadline = time.monotonic() + HEALTH_SECS
+    while time.monotonic() < deadline:
+        active = run("systemctl", "is-active", "--quiet", f"{c['unit']}.service", check=False)
+        if active.returncode == 0:
+            try:
+                url = f"http://127.0.0.1:{c['port']}/"
+                with urllib.request.urlopen(url, timeout=3) as response:
+                    if response.status == 200:
+                        return True
+            except OSError:
+                pass
+        time.sleep(1)
+    return False
+
+
+def switch(env, c, release, data):
+    run("systemctl", "stop", f"{c['unit']}.service")
+    point(release_link(env), f"releases/{release}")
+    point(state_dir(c) / "current", f"versions/{data}")
+    run("systemctl", "start", f"{c['unit']}.service", check=False)
+    return healthy(c)
+
+
+def activate(env, envs, state, release, data=None):
+    """Runs `release` on `env`, with a copy of its current data (or the data
+    version `data`); goes back to what ran before if it doesn't come up."""
+    c = envs[env]
+    before = current(state, env)
+    old_data = current_version(c)
+    old_release = os.readlink(release_link(env)).split("/")[-1] if release_link(env).is_symlink() else None
+    run("systemctl", "stop", f"{c['unit']}.service")
+    copied = data is None
+    if copied:
+        data = copy_version(c, old_data, f"{now_id()}-{release}")
+    say(f"{env}: starting {release} with data {data}")
+    if switch(env, c, release, data):
+        run("systemctl", "enable", "--quiet", f"{c['unit']}.service")
+        return data
+    warn(f"{env} didn't come up with {release}:")
+    run("journalctl", "-u", f"{c['unit']}.service", "-n", "30", "--no-pager", "-o", "cat", check=False)
+    if copied and (state_dir(c) / "versions" / data).exists():
+        failed = f"{data}.failed"
+        os.replace(state_dir(c) / "versions" / data, state_dir(c) / "versions" / failed)
+        say(f"{env}: kept that run's data as {failed}")
+    if old_release is not None and old_data is not None:
+        say(f"{env}: going back to {old_release}")
+        if not switch(env, c, old_release, old_data):
+            raise Fail(f"{env} doesn't come up with {old_release} either: see journalctl -u {c['unit']}")
+    elif before is None:
+        run("systemctl", "stop", f"{c['unit']}.service", check=False)
+        point(state_dir(c) / "current", f"versions/{old_data}")
+    raise Fail(f"{env} wasn't changed")
+
+
+def record(state, env, release, data, action):
+    state[env].append({"release": release, "data": data, "time": now_id(), "action": action})
+    del state[env][:-HISTORY_KEPT]
+
+
+# ── Commands ─────────────────────────────────────────────────────────────────
+
+
+def cmd_install(args):
+    if args.config:
+        envs = check_config(json.loads(Path(args.config).read_text()))
+        make_dir(ETC, 0o755)
+        shutil.copyfile(args.config, CONFIG_FILE)
+        os.chmod(CONFIG_FILE, 0o600)
+        say(f"config: {CONFIG_FILE}")
+    else:
+        envs = load_config()
+
+    # this tool and its templates
+    here = Path(__file__).resolve().parent
+    if here != LIB:
+        if LIB.exists():
+            shutil.rmtree(LIB)
+        make_dir(LIB, 0o755)
+        shutil.copy2(here / "passman-deploy", LIB / "passman-deploy")
+        shutil.copytree(here / "templates", LIB / "templates")
+        for path in [LIB, *LIB.rglob("*")]:
+            os.lchown(path, 0, 0)
+            os.chmod(path, 0o755 if path.is_dir() or path.name == "passman-deploy" else 0o644)
+    point(SBIN_LINK, LIB / "passman-deploy")
+
+    # users, directories, first data
+    lines = [f'u {c["user"]} - "Passman ({env})" - -' for env, c in envs.items()]
+    write_file(SYSUSERS_FILE, "\n".join(lines) + "\n", 0o644)
+    run("systemd-sysusers", SYSUSERS_FILE)
+    make_dir(OPT, 0o755)
+    make_dir(RELEASES, 0o755)
+    if not LOCK_FILE.exists():
+        write_file(LOCK_FILE, "", 0o600)
+    make_dir(BACKUPS, 0o700)
+    for env, c in envs.items():
+        make_dir(BACKUPS / env, 0o700)
+        ensure_data(env, c)
+
+    with Lock():
+        install_units(envs)
+        install_nginx(envs)
+        state = load_state()
+        for env, c in envs.items():
+            if current(state, env) is not None:
+                run("systemctl", "restart", f"{c['unit']}.service")
+                say(f"{env}: restarted ({'up' if healthy(c) else 'NOT answering'})")
+    say("installed; next: passman-deploy deploy staging BUNDLE")
+
+
+def cmd_deploy(args):
+    envs = load_config()
+    with Lock():
+        state = load_state()
+        release = add_release(args.bundle)
+        data = activate("staging", envs, state, release)
+        record(state, "staging", release, data, "deploy")
+        save_state(state)
+        prune_versions("staging", envs["staging"], state)
+        prune_releases(state)
+    say(f"staging runs {release} at https://{envs['staging']['domain']}; "
+        "passman-deploy promote puts it on production")
+
+
+def cmd_promote(args):
+    envs = load_config()
+    with Lock():
+        state = load_state()
+        staged = current(state, "staging")
+        if staged is None:
+            raise Fail("nothing is deployed on staging")
+        release = staged["release"]
+        if not healthy(envs["staging"]):
+            raise Fail("staging isn't answering, so its release isn't promoted")
+        data = activate("production", envs, state, release)
+        record(state, "production", release, data, "promote")
+        save_state(state)
+        prune_versions("production", envs["production"], state)
+        prune_releases(state)
+    say(f"production runs {release} at https://{envs['production']['domain']}")
+
+
+def cmd_rollback(args):
+    envs = load_config()
+    env = args.env
+    with Lock():
+        state = load_state()
+        if len(state[env]) < 2:
+            raise Fail(f"{env} has no earlier deployment to go back to")
+        undone = state[env][-1]
+        target = state[env][-2]
+        if args.data:
+            say(f"{env}: back to {target['release']} and its data {target['data']} "
+                f"(changes since are kept in {undone['data']})")
+            data = activate(env, envs, state, target["release"], data=target["data"])
+        else:
+            data = activate(env, envs, state, target["release"])
+        state[env].pop()
+        state[env][-1] = {**target, "data": data, "time": now_id(), "action": "rollback"}
+        save_state(state)
+    say(f"{env} runs {target['release']} again")
+
+
+def backup(env, c):
+    data = state_dir(c) / "current"
+    if not data.is_symlink():
+        return None
+    target_dir = BACKUPS / env
+    name = f"{env}-{now_id()}.tar.zst"
+    tmp = target_dir / f".{name}.tmp"
+    run("tar", "--zstd", "-C", data.resolve(), "-cf", tmp, ".")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, target_dir / name)
+    kept = sorted(p for p in target_dir.glob(f"{env}-*.tar.zst"))
+    for old in kept[: max(0, len(kept) - c["keepBackups"])]:
+        old.unlink()
+    return target_dir / name
+
+
+def cmd_backup(args):
+    envs = load_config()
+    with Lock():
+        for env in args.envs or ENVS:
+            made = backup(env, envs[env])
+            say(f"{env}: {made or 'no data yet'}")
+
+
+def cmd_status(args):
+    envs = load_config()
+    state = load_state()
+    for env, c in envs.items():
+        entry = current(state, env)
+        active = run("systemctl", "is-active", f"{c['unit']}.service", check=False, capture=True).stdout.strip()
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{c['port']}/", timeout=3) as r:
+                answers = r.status == 200
+        except OSError:
+            answers = False
+        backups = sorted((BACKUPS / env).glob(f"{env}-*.tar.zst"))
+        say(f"{env}: https://{c['domain']} → 127.0.0.1:{c['port']} ({c['unit']}.service {active}, "
+            f"{'answering' if answers else 'NOT answering'})")
+        if entry:
+            say(f"  release {entry['release']} ({entry['action']} {entry['time']}), data {current_version(c)}")
+        else:
+            say("  nothing deployed yet")
+        say(f"  {len(backups)} backups" + (f", latest {backups[-1].name}" if backups else ""))
+        for older in reversed(state[env][:-1]):
+            say(f"  before: {older['release']} ({older['action']} {older['time']})")
+
+
+def cmd_seed_staging(args):
+    if not args.yes:
+        raise Fail("seed-staging replaces staging's data with a copy of production's "
+                   "(accounts, vaults, policies; not its config or push subscriptions). "
+                   "Pass --yes to do it.")
+    envs = load_config()
+    prod, stage = envs["production"], envs["staging"]
+    with Lock():
+        state = load_state()
+        entry = current(state, "staging")
+        if entry is None:
+            raise Fail("deploy something to staging first")
+        name = f"{now_id()}-seeded"
+        versions = state_dir(stage) / "versions"
+        tmp = versions / f".{name}.tmp"
+        remove(tmp)
+        run("cp", "-a", (state_dir(stage) / "current").resolve(), tmp)
+        source = (state_dir(prod) / "current").resolve()
+        # staging keeps its own push key and subscriptions
+        own_push = tmp / ".push-kept"
+        if (tmp / "server_data" / ".push").exists():
+            os.replace(tmp / "server_data" / ".push", own_push)
+        remove(tmp / "server_data")
+        run("cp", "-a", source / "server_data", tmp / "server_data")
+        remove(tmp / "server_data" / ".push")
+        if own_push.exists():
+            os.replace(own_push, tmp / "server_data" / ".push")
+        shutil.copy2(source / "policies.json", tmp / "policies.json")
+        run("chown", "-R", f"{stage['user']}:{stage['user']}", tmp)
+        os.replace(tmp, versions / name)
+        data = activate("staging", envs, state, entry["release"], data=name)
+        record(state, "staging", entry["release"], data, "seed")
+        save_state(state)
+        prune_versions("staging", stage, state)
+    say("staging now has a copy of production's data")
+
+
+def cmd_show_password(args):
+    c = load_config()[args.env]
+    config = json.loads((state_dir(c) / "current" / "config.json").read_text())
+    print(config["ServerAccessPassword"])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command", required=True)
+    p = sub.add_parser("install")
+    p.add_argument("--config")
+    p.set_defaults(func=cmd_install)
+    p = sub.add_parser("deploy")
+    p.add_argument("env", choices=["staging"])
+    p.add_argument("bundle")
+    p.set_defaults(func=cmd_deploy)
+    p = sub.add_parser("promote")
+    p.set_defaults(func=cmd_promote)
+    p = sub.add_parser("rollback")
+    p.add_argument("env", choices=ENVS)
+    p.add_argument("--data", action="store_true")
+    p.set_defaults(func=cmd_rollback)
+    p = sub.add_parser("backup")
+    p.add_argument("envs", nargs="*", choices=ENVS)
+    p.set_defaults(func=cmd_backup)
+    p = sub.add_parser("status")
+    p.set_defaults(func=cmd_status)
+    p = sub.add_parser("seed-staging")
+    p.add_argument("--yes", action="store_true")
+    p.set_defaults(func=cmd_seed_staging)
+    p = sub.add_parser("show-password")
+    p.add_argument("env", choices=ENVS)
+    p.set_defaults(func=cmd_show_password)
+    args = parser.parse_args()
+    if os.geteuid() != 0:
+        print("passman-deploy must run as root (sudo)", file=sys.stderr)
+        return 1
+    os.umask(0o022)
+    try:
+        args.func(args)
+    except Fail as e:
+        print(f"passman-deploy: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Builds a release bundle for deploy/passman-deploy:
+# target/bundles/passman-ts-rs-<commit>/ with the server (bin/), the web app
+# (dist/), the deploy tool and templates (deploy/) and RELEASE (the commit).
+# Run as a normal user; deploying it needs root:
+#   sudo passman-deploy deploy staging target/bundles/passman-ts-rs-<commit>
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+allow_dirty=0
+if [ "${1:-}" = "--allow-dirty" ]; then allow_dirty=1; fi
+commit=$(git rev-parse --short=12 HEAD)
+if [ -n "$(git status --porcelain)" ]; then
+  if [ "$allow_dirty" = 0 ]; then
+    echo "There are uncommitted changes: commit them, or pass --allow-dirty (for trying things out)." >&2
+    exit 1
+  fi
+  commit="$commit-dirty"
+fi
+
+if [ -f "$HOME/.cargo/env" ]; then source "$HOME/.cargo/env"; fi
+[ -d .patched-crates ] || ./scripts/patch-crates.sh
+
+echo "--- Building the server ---"
+cargo build --release --locked --bin passman_ts_rs
+
+echo "--- Building the web app ---"
+npm ci --no-audit --no-fund
+rm -rf dist .parcel-cache
+npm run build
+
+out="target/bundles/passman-ts-rs-$commit"
+echo "--- Assembling $out ---"
+rm -rf "$out"
+mkdir -p "$out/bin" "$out/deploy"
+cp target/release/passman_ts_rs "$out/bin/"
+cp -r dist "$out/dist"
+cp deploy/passman-deploy deploy/README.md deploy/deploy.example.json "$out/deploy/"
+cp -r deploy/templates "$out/deploy/templates"
+{
+  echo "commit=$commit"
+  echo "built=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+} > "$out/RELEASE"
+# nothing in a bundle should be writable by others, nor be a link
+chmod -R go-w "$out"
+if [ -n "$(find "$out" ! -type f ! -type d)" ]; then
+  echo "The bundle has something other than files and directories." >&2
+  exit 1
+fi
+echo "$PWD/$out"

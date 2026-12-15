@@ -9,3 +9,4 @@ config.json
 policies.json
 .patched-crates
 dist-extension
+/deploy/deploy.json

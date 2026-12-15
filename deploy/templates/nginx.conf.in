@@ -1,0 +1,54 @@
+# Passman (@@ENV@@) at @@DOMAIN@@. Written by passman-deploy from
+# deploy/templates/nginx.conf.in: edit that and run `passman-deploy install`
+# rather than changing this file.
+
+# No query strings (usernames) in the access log; secrets are only ever in
+# headers and bodies, which nginx doesn't log.
+log_format @@LOG_FORMAT@@ '$remote_addr [$time_local] "$request_method $uri $server_protocol" '
+                          '$status $body_bytes_sent $request_time "$http_user_agent"';
+
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name @@DOMAIN@@;
+
+    ssl_certificate @@CERTIFICATE@@;
+    ssl_certificate_key @@CERTIFICATE_KEY@@;
+    ssl_protocols TLSv1.3;
+    # hybrid post-quantum key exchange first (OpenSSL 3.5 and later)
+    ssl_ecdh_curve X25519MLKEM768:X25519:secp256r1;
+    ssl_session_tickets off;
+
+    add_header Strict-Transport-Security "max-age=31536000" always;
+
+    access_log /var/log/nginx/@@UNIT@@.access.log @@LOG_FORMAT@@;
+    error_log /var/log/nginx/@@UNIT@@.error.log error;
+
+@@ALLOW@@
+
+    # shared vault uploads can be large (the server sets the real limits)
+    client_max_body_size 80m;
+
+    # static files only: API responses aren't compressed (BREACH)
+    gzip on;
+    gzip_proxied any;
+    gzip_min_length 1024;
+    gzip_types application/javascript text/css application/wasm image/svg+xml application/manifest+json;
+
+    location / {
+        proxy_pass http://127.0.0.1:@@PORT@@;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        # boot key release long-polls wait up to 55 seconds
+        proxy_read_timeout 75s;
+        proxy_send_timeout 75s;
+    }
+}
+
+# No port 80 server: one here would become the default server for every host
+# on port 80 (nginx makes the first one the default), so redirecting HTTP to
+# HTTPS is left to the host's own catch-all server. HSTS keeps browsers on
+# HTTPS after their first visit.
