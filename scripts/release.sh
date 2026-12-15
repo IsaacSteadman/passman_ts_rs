@@ -19,7 +19,8 @@ if [ -n "$(git status --porcelain)" ]; then
 fi
 
 if [ -f "$HOME/.cargo/env" ]; then source "$HOME/.cargo/env"; fi
-[ -d .patched-crates ] || ./scripts/patch-crates.sh
+# (does nothing if the patched crates are up to date)
+./scripts/patch-crates.sh
 
 echo "--- Building the server ---"
 cargo build --release --locked --bin passman_ts_rs

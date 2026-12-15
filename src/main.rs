@@ -142,6 +142,9 @@ async fn main() -> anyhow::Result<()> {
             .configure(routes::push::configure)
             .default_service(web::to(routes::frontend::frontend_handler))
     })
+    // stopping (for a deploy or a backup) doesn't wait for long-polls,
+    // which their clients repeat
+    .shutdown_timeout(5)
     .bind(("127.0.0.1", port))?
     .run()
     .await?;

@@ -40,18 +40,24 @@ A data directory holds `config.json`, `policies.json` and `server_data/`.
   127.0.0.1 only and takes the client's address from `X-Real-IP` for rate
   limiting.
 - **No secrets in logs.** Credentials only travel in headers and bodies.
-  nginx's access log leaves out query strings (which hold usernames); the
-  server logs errors, not requests, to the journal.
-- **Backups.** Every deploy, promote, rollback and seed makes a new data
-  version from a copy of the current one, so earlier data is kept as it
-  was (the last 10 for production, 5 for staging). A timer also archives
+  nginx's access log leaves out query strings (which hold usernames; nginx's
+  error log, which only gets errors such as the server not answering, does
+  include the failing request's line); the server logs errors, not
+  requests, to the journal.
+- **Backups.** Every deploy, promote, rollback, restore and seed makes a new
+  data version from a copy of the current one, so earlier data is kept as
+  it was (the last 10 for production, 5 for staging). A timer also archives
   each environment's data daily at about 03:30 (30 kept for production, 7
-  for staging). They're on the same disk: copy `/var/backups/passman-ts-rs`
-  elsewhere too.
+  for staging). A shared vault change writes several files, so a copy is
+  only taken with the service stopped: it's down for the few seconds that
+  takes (clients retry). They're on the same disk: copy
+  `/var/backups/passman-ts-rs` elsewhere too.
 
 ## First time
 
-1. DNS records for both domains, pointing at the host, and certificates that
+1. DNS records for both domains, pointing at the host (A records: the nginx
+   servers listen on IPv4 only, so an AAAA record would send IPv6 clients
+   to whatever else the host serves there), and certificates that
    cover them (a wildcard certificate covers one level: `*.example.com`
    covers `pm.example.com`, not `pm.staging.example.com`). With certbot and
    Cloudflare DNS, for example:
@@ -96,25 +102,32 @@ sudo passman-deploy promote
 ```
 
 `deploy` and `promote` stop the service, copy its data into a new version,
-switch to the release and wait up to 30 seconds for it to answer; if it
-doesn't, they switch back to the previous release and data (the failed run's
-data is kept as `<version>.failed`) and say why (from the journal).
+switch to the release and wait up to 30 seconds for it to answer (as that
+release); if it doesn't, or anything else goes wrong (Ctrl-C included), they
+switch back to exactly the previous release and data (the failed run's data
+is kept as `<version>.failed`) and say why (from the journal). A run that's
+killed outright is noticed, and squared up with what's running, by the next
+one. One `passman-deploy` runs at a time (the backup timer included).
 
 - `sudo passman-deploy status`: what runs where, earlier releases, backups.
 - `sudo passman-deploy rollback production`: the previous release, with
-  the current data. `--data` also goes back to the data as it was before the
-  last deploy (what changed since is kept in the newer version).
+  the current data. `--data` also goes back to (a copy of) the data as it
+  was before the last deploy (what changed since is kept in the newer
+  version). Running it again goes back one more.
 - `sudo passman-deploy seed-staging --yes`: gives staging a copy of
   production's accounts, vaults and policies (keeping staging's own config,
   server access password and push key), to try a release on real data.
-  Vaults are encrypted in the browser, so the server never sees what's in
-  them either way.
-- `sudo passman-deploy backup`: archive now (what the timer runs).
+  Production is stopped for the few seconds the copy takes. Vaults are
+  encrypted in the browser, so the server never sees what's in them either
+  way.
+- `sudo passman-deploy backup [ENV…]`: archive now (what the timer runs).
+- `sudo passman-deploy restore ENV ARCHIVE`: runs `ENV` (on its current
+  release) with the data from a backup archive. The data before is kept:
+  `rollback ENV --data` goes back to it.
 
 When `deploy/` changes (the tool or its templates), run `install` from the
 new release (`sudo $B/deploy/passman-deploy install`) to update the tool,
-units and nginx configuration; it restarts the services.
-
-To restore a backup: stop the service, unpack the archive into a new
-directory under `versions/` (owned by the service's user, 0700), point
-`current` at it, and start the service.
+units and nginx configuration; it restarts the services and checks they
+answer. If any of that fails, it puts the previous installation back. It
+won't change a deployed environment's `unit` or `user` (that would start it
+on new, empty data).
