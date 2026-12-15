@@ -22,8 +22,6 @@ pub async fn route(
     req: HttpRequest,
     mut payload: web::Payload,
 ) -> impl Responder {
-    eprintln!("POST /pass-table\n  query = {query:?}");
-
     let content_length = match get_content_length(&req) {
         Err(e) => return e,
         Ok(o) => o,

@@ -392,7 +392,6 @@ pub async fn get_identity(
     query: web::Query<GetIdentityParams>,
     req: HttpRequest,
 ) -> impl Responder {
-    eprintln!("GET /identity\n  query = {query:?}");
     let GetIdentityParams {
         username,
         server_ns,
@@ -449,7 +448,6 @@ pub async fn put_identity(
     body: web::Json<IdentityBody>,
     req: HttpRequest,
 ) -> impl Responder {
-    eprintln!("PUT /identity\n  query = {query:?}");
     let params = query.into_inner();
     if let Err(e) = authenticate(&app_state, &req, &params).await {
         return e;
@@ -542,7 +540,6 @@ pub async fn list(
     query: web::Query<UserParams>,
     req: HttpRequest,
 ) -> impl Responder {
-    eprintln!("GET /shared-vaults\n  query = {query:?}");
     let params = query.into_inner();
     if let Err(e) = authenticate(&app_state, &req, &params).await {
         return e;
@@ -600,7 +597,6 @@ pub async fn create(
     req: HttpRequest,
     mut payload: web::Payload,
 ) -> impl Responder {
-    eprintln!("POST /shared-vaults\n  query = {query:?}");
     let params = query.into_inner();
     if let Err(e) = authenticate(&app_state, &req, &params).await {
         return e;
@@ -711,7 +707,6 @@ pub async fn get_records(
     query: web::Query<RecordsParams>,
     req: HttpRequest,
 ) -> impl Responder {
-    eprintln!("GET /shared-vaults/{path}/records\n  query = {query:?}");
     let RecordsParams {
         username,
         server_ns,
@@ -753,7 +748,6 @@ pub async fn post_record(
     req: HttpRequest,
     mut payload: web::Payload,
 ) -> impl Responder {
-    eprintln!("POST /shared-vaults/{path}/records\n  query = {query:?}");
     let params = query.into_inner();
     let if_match = match required_if_match(if_match) {
         Err(e) => return e,
@@ -878,7 +872,6 @@ pub async fn get_version(
     query: web::Query<UserParams>,
     req: HttpRequest,
 ) -> impl Responder {
-    eprintln!("GET /shared-vaults/{path}/version\n  query = {query:?}");
     let params = query.into_inner();
     if let Err(e) = authenticate(&app_state, &req, &params).await {
         return e;
@@ -924,7 +917,6 @@ pub async fn put_version(
     req: HttpRequest,
     mut payload: web::Payload,
 ) -> impl Responder {
-    eprintln!("PUT /shared-vaults/{path}/version\n  query = {query:?}");
     let params = query.into_inner();
     let if_match = match required_if_match(if_match) {
         Err(e) => return e,
@@ -1024,7 +1016,6 @@ pub async fn get_archive(
     req: HttpRequest,
 ) -> impl Responder {
     let (id, epoch) = path.into_inner();
-    eprintln!("GET /shared-vaults/{id}/archive/{epoch}\n  query = {query:?}");
     let params = query.into_inner();
     if let Err(e) = authenticate(&app_state, &req, &params).await {
         return e;
@@ -1076,7 +1067,6 @@ pub async fn leave(
     req: HttpRequest,
     mut payload: web::Payload,
 ) -> impl Responder {
-    eprintln!("POST /shared-vaults/{path}/leave\n  query = {query:?}");
     let params = query.into_inner();
     if let Err(e) = authenticate(&app_state, &req, &params).await {
         return e;
@@ -1157,7 +1147,6 @@ pub async fn delete_vault(
     query: web::Query<UserParams>,
     req: HttpRequest,
 ) -> impl Responder {
-    eprintln!("DELETE /shared-vaults/{path}\n  query = {query:?}");
     let params = query.into_inner();
     if let Err(e) = authenticate(&app_state, &req, &params).await {
         return e;

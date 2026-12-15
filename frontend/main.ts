@@ -162,6 +162,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       getSession: () => contentHandle.getSession(),
       getBoot: () => contentHandle.getBoot(),
       setBoot: (boot) => contentHandle.setBoot(boot),
+      getSavedBoot: () => contentHandle.getSavedBoot(),
       getTables: () => contentHandle.getCurrentData()?.tables ?? null,
     },
   );

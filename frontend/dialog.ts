@@ -111,13 +111,17 @@ export function download(
 
 /** Lets the user pick a file; its contents, or null if they didn't. */
 export function pickFile(accept = ""): Promise<Uint8Array<ArrayBuffer> | null> {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     const input = el("input");
     input.type = "file";
     if (accept) input.accept = accept;
-    input.addEventListener("change", async () => {
+    input.addEventListener("change", () => {
       const file = input.files?.[0];
-      resolve(file ? new Uint8Array(await file.arrayBuffer()) : null);
+      if (file == null) return resolve(null);
+      file.arrayBuffer().then(
+        (data) => resolve(new Uint8Array(data)),
+        () => reject(new Error(`Couldn't read ${file.name}.`)),
+      );
     });
     input.addEventListener("cancel", () => resolve(null));
     input.click();

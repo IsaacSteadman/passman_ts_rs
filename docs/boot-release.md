@@ -70,8 +70,10 @@ in the vault, and registers the policy on the server:
 ```
 
 *Download VK* saves VK's public key (the 1985 raw bytes) for the machine's
-boot image. A machine has 1 to 4 disk keys and up to 16 approved PCR sets;
-every set must have a value for each enforced PCR.
+boot image. A machine has 1 to 4 disk keys and up to 16 approved PCR sets,
+with different names; every set must have a value for each enforced PCR.
+Sets keep the values of every PCR reported, so a PCR that's only reported
+now (like PCR 1) can be enforced later with *Enforced PCRs…*.
 
 ## A boot
 
@@ -200,6 +202,10 @@ runs through enrolling, approving, a PCR change and denying with it.
 
 ## Limitations
 
+- **Backups.** Encrypted backups and exports hold the tables (so the disk
+  keys) but not the enrolled machines and their release keys. After
+  restoring into a new account, enroll each machine again and put its new
+  VK public key in its boot image.
 - **AK isn't proven to be in the TPM.** The enrollment's AK is trusted as the
   owner pastes it (from the machine's console, at install); there's no
   `TPM2_ActivateCredential` exchange with the EK. The EK certificates are

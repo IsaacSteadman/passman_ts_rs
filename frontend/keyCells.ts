@@ -430,9 +430,9 @@ function showSignDialog(data: KeyPairData): void {
   pick.name = "choose-file";
   pick.addEventListener("click", async () => {
     error.textContent = "";
-    const file = await pickFile();
-    if (file == null) return;
     try {
+      const file = await pickFile();
+      if (file == null) return;
       const pkcs8 = fromBase64Url(data.privateKey);
       const signature =
         format.value === "cms" && data.certificate

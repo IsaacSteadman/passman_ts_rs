@@ -18,7 +18,6 @@ pub async fn route(
     query: web::Query<GetPassTableParams>,
     req: HttpRequest,
 ) -> impl Responder {
-    eprintln!("GET /pass-table\n  query = {query:?}");
     let GetPassTableParams {
         username,
         server_ns,

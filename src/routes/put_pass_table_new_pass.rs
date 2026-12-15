@@ -23,7 +23,6 @@ pub async fn route(
     req: HttpRequest,
     mut payload: web::Payload,
 ) -> impl Responder {
-    eprintln!("PUT /pass-table-new-pass\n  query = {query:?}\n  if_match = {if_match:?}");
     let if_match = match required_if_match(if_match) {
         Err(e) => return e,
         Ok(o) => o,

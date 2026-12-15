@@ -48,6 +48,8 @@ export interface BootPanelDeps {
   getBoot: () => BootData | null;
   /** Saves the machines in the vault; true once the server has them. */
   setBoot: (boot: BootData) => Promise<boolean>;
+  /** The machines as last saved on the server. */
+  getSavedBoot: () => BootData | null;
   getTables: () => PassTableData[] | null;
 }
 
@@ -193,6 +195,14 @@ function parsePcrValues(text: string): Record<string, string> {
   return out;
 }
 
+/** `base`, or `base (2)`, `base (3)`… if a set already has that name. */
+function uniqueSetName(sets: PcrSet[], base: string): string {
+  const taken = new Set(sets.map((s) => s.name));
+  let name = base;
+  for (let n = 2; taken.has(name); n++) name = `${base} (${n})`;
+  return name;
+}
+
 function fingerprintOf(publicKeyB64: string): string {
   try {
     return boot_fingerprint(fromBase64Url(publicKeyB64));
@@ -266,13 +276,21 @@ export function initBootPanel(
     status.textContent = text;
   }
 
-  async function saveMachines(list: BootMachine[]): Promise<void> {
-    const saved = await deps.setBoot({ machines: list });
-    if (!saved)
-      setStatus(
-        "Saved on this device; the vault will reach the server when it can.",
-      );
+  /** Saves the machines in the vault. Machines are only registered on
+   *  the server (and their release keys offered for boot images) once the
+   *  vault with them is saved there, so a release key that isn't kept can't
+   *  end up in a boot image. */
+  async function saveMachines(list: BootMachine[]): Promise<boolean> {
+    if (await deps.setBoot({ machines: list })) return true;
+    setStatus(NOT_SAVED);
+    return false;
   }
+
+  const NOT_SAVED =
+    "Not saved on the server yet (offline, or the vault changed elsewhere: see above), so the server wasn't updated. Try again once the vault is saved.";
+
+  const savedMachine = (id: string): BootMachine | undefined =>
+    deps.getSavedBoot()?.machines.find((m) => m.policy.machineId === id);
 
   async function register(policy: MachinePolicy): Promise<void> {
     const session = deps.getSession();
@@ -473,14 +491,16 @@ export function initBootPanel(
     if (session == null || machine == null) return;
     by.disabled = true;
     try {
+      let trustNote = "";
       if (trust) {
+        // every PCR quoted, so any of them can be enforced later
         const values: Record<string, string> = {};
-        for (const index of machine.policy.enforcedPcrs) {
-          const pcr = local.pcrs.find((p) => p.index === index);
-          if (pcr) values[String(index)] = pcr.value;
-        }
+        for (const pcr of local.pcrs) values[String(pcr.index)] = pcr.value;
         const set: PcrSet = {
-          name: `approved ${new Date().toISOString().slice(0, 16).replace("T", " ")}`,
+          name: uniqueSetName(
+            machine.policy.pcrSets,
+            `approved ${new Date().toISOString().slice(0, 19).replace("T", " ")}`,
+          ),
           values,
         };
         machine.policy.pcrSets = [...machine.policy.pcrSets, set].slice(
@@ -488,8 +508,8 @@ export function initBootPanel(
         );
         machine.updated = new Date().toISOString();
         boot_check_policy(JSON.stringify(machine.policy));
-        await saveMachines(list);
-        await register(machine.policy);
+        if (await saveMachines(list)) await register(machine.policy);
+        else trustNote = " Its PCR values aren't trusted yet: " + NOT_SAVED;
       }
       const vaultKeys = symmetricKeysIn(deps.getTables() ?? []);
       const keys = info.request.keyIds.map((keyId) => {
@@ -510,7 +530,7 @@ export function initBootPanel(
         `/boot/v1/requests/${encodeURIComponent(info.nonce)}/approve`,
         response,
       );
-      setStatus(`Approved the boot of ${info.machineId}.`);
+      setStatus(`Approved the boot of ${info.machineId}.${trustNote}`);
     } catch (e) {
       setStatus(`Couldn't approve: ${errorText(e)}`);
     }
@@ -581,8 +601,21 @@ export function initBootPanel(
           : valuesEqual(server.policy, policy)
             ? ""
             : " — the server's copy is out of date";
-    const summary = el("summary", "", `${policy.machineId}${sync}`);
+    const saved = valuesEqual(savedMachine(policy.machineId), machine);
+    const summary = el(
+      "summary",
+      "",
+      `${policy.machineId}${saved ? sync : " — not saved on the server yet"}`,
+    );
     card.append(summary);
+    if (!saved)
+      card.append(
+        el(
+          "p",
+          "pm-modal-error",
+          "This machine's settings aren't saved in your vault on the server yet. Its release key can't be downloaded, and the server isn't updated, until they are.",
+        ),
+      );
     const vaultKeys = symmetricKeysIn(deps.getTables() ?? []);
     card.append(
       el(
@@ -644,16 +677,47 @@ export function initBootPanel(
         policy.enforcedPcrs.join(", "),
       );
       if (text == null) return;
-      const list = text
-        .split(/[\s,]+/)
-        .filter(Boolean)
-        .map(Number);
+      const list = [
+        ...new Set(
+          text
+            .split(/[\s,]+/)
+            .filter(Boolean)
+            .map(Number),
+        ),
+      ].sort((a, b) => a - b);
+      if (
+        list.length === 0 ||
+        !list.every((i) => Number.isInteger(i) && i >= 0 && i < 24)
+      ) {
+        setStatus("PCRs are numbers from 0 to 23; at least one is needed.");
+        return;
+      }
+      // sets without a value for a newly enforced PCR can't stay
+      const lacking = policy.pcrSets.filter((s) =>
+        list.some((i) => s.values[String(i)] == null),
+      );
+      if (lacking.length === policy.pcrSets.length) {
+        setStatus(
+          `No approved PCR set has values for all of PCRs ${list.join(", ")}. Add a set with them first (Add PCR set…).`,
+        );
+        return;
+      }
+      if (
+        lacking.length > 0 &&
+        !confirm(
+          `These approved PCR sets have no value for a newly enforced PCR and will be removed: ${lacking.map((s) => s.name).join(", ")}. Continue?`,
+        )
+      )
+        return;
+      const drop = new Set(lacking.map((s) => s.name));
       void updateMachine(policy.machineId, (p) => {
-        p.enforcedPcrs = [...new Set(list)].sort((a, b) => a - b);
+        p.enforcedPcrs = list;
+        p.pcrSets = p.pcrSets.filter((s) => !drop.has(s.name));
       });
     });
     const update = button("Update server");
     update.name = "update-server";
+    update.disabled = !saved;
     update.addEventListener("click", async () => {
       try {
         await register(policy);
@@ -665,6 +729,7 @@ export function initBootPanel(
     });
     const vk = button("Download VK public key");
     vk.name = "download-vk";
+    vk.disabled = !saved;
     vk.addEventListener("click", () =>
       download(`${policy.machineId}-vk.pub`, fromBase64Url(policy.vkPublicKey)),
     );
@@ -692,7 +757,10 @@ export function initBootPanel(
       return;
     }
     machine.updated = new Date().toISOString();
-    await saveMachines(list);
+    if (!(await saveMachines(list))) {
+      await refresh();
+      return;
+    }
     try {
       await register(machine.policy);
     } catch (e) {
@@ -716,7 +784,7 @@ export function initBootPanel(
       el(
         "p",
         "pm-device-status",
-        "Values for the enforced PCRs, e.g. predicted with systemd-measure for a new boot image. Enforced PCRs left out are taken from the most recent set.",
+        "Values for the enforced PCRs, e.g. predicted with systemd-measure for a new boot image (values for other PCRs are kept too, so they can be enforced later). Enforced PCRs left out are taken from the most recent set.",
       ),
       field("Name", name),
       field("PCR values (JSON)", values),
@@ -726,7 +794,7 @@ export function initBootPanel(
       try {
         const given = parsePcrValues(values.value);
         const last = machine.policy.pcrSets[machine.policy.pcrSets.length - 1];
-        const merged: Record<string, string> = {};
+        const merged: Record<string, string> = { ...given };
         for (const index of machine.policy.enforcedPcrs) {
           const value = given[String(index)] ?? last?.values[String(index)];
           if (value == null) throw new Error(`No value for PCR ${index}.`);
@@ -804,8 +872,9 @@ export function initBootPanel(
       )
     )
       return;
-    await saveMachines(machines().filter((m) => m.policy.machineId !== id));
-    await unregister(id);
+    if (await saveMachines(machines().filter((m) => m.policy.machineId !== id)))
+      await unregister(id);
+    else await refresh();
   }
 
   // ── Enrolling ──────────────────────────────────────────────────────────────
@@ -879,9 +948,13 @@ export function initBootPanel(
         const enforced = DEFAULT_ENFORCED.filter(
           (i) => enrollment.pcrs.values[String(i)] != null,
         );
+        // every PCR reported, so any of them can be enforced later
         const values: Record<string, string> = {};
-        for (const i of enforced)
-          values[String(i)] = enrollment.pcrs.values[String(i)].toLowerCase();
+        for (const [i, value] of Object.entries(enrollment.pcrs.values)) {
+          if (typeof value !== "string")
+            throw new Error(`PCR ${i}'s value isn't a string.`);
+          values[i] = value.toLowerCase();
+        }
         const policy: MachinePolicy = {
           machineId: enrollment.machineId,
           akPublicKey: enrollment.akPublicKey,
@@ -902,10 +975,17 @@ export function initBootPanel(
         if (enrollment.ekCertificates?.length)
           machine.ekCertificates = enrollment.ekCertificates;
         submit.disabled = true;
-        await saveMachines([
+        const saved = await saveMachines([
           ...machines().filter((m) => m.policy.machineId !== policy.machineId),
           machine,
         ]);
+        if (!saved) {
+          submit.disabled = false;
+          await refresh();
+          throw new Error(
+            `${policy.machineId} isn't saved in your vault on the server yet, so it wasn't registered and its release key can't be used. Try again once the vault is saved (enrolling again keeps the same release key).`,
+          );
+        }
         try {
           await register(policy);
         } catch (e) {

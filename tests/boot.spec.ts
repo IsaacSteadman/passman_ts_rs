@@ -106,7 +106,15 @@ test.describe("Boot key release", () => {
     const dir = await mkdtemp(path.join(tmpdir(), "passman-boot-"));
     const state = path.join(dir, "machine.json");
     const machineId = `m-${Date.now()}`;
-    page.on("dialog", (dialog) => void dialog.accept("not this time"));
+    page.on(
+      "dialog",
+      (dialog) =>
+        void dialog.accept(
+          dialog.message().startsWith("PCRs that must match")
+            ? "0, 1, 2, 4, 7, 11"
+            : "not this time",
+        ),
+    );
     await registerAndLogin(page, uniqueUsername());
 
     // a 512-bit disk key in a table
@@ -208,6 +216,19 @@ test.describe("Boot key release", () => {
     result = await booting;
     expect(result.code).toBe(2);
     expect(result.out).toEqual({ status: "denied", reason: "not this time" });
+
+    // PCR 1 was only reported, but the sets kept its value, so it can be
+    // enforced now, and boots still match
+    await machine.locator("button:has-text('Enforced PCRs')").click();
+    await expect(machine).toContainText("Enforced PCRs: 0, 1, 2, 4, 7, 11.");
+    await expect(machine.locator("summary")).toHaveText(machineId);
+    booting = boot([...sim, "--change-pcr", "4"]);
+    card = await pendingRequest(page);
+    await expect(card.locator("[name='pcr-match']")).toContainText(
+      'match the approved set "approved',
+    );
+    await card.locator("button[name='approve']").click();
+    expect((await booting).code).toBe(0);
 
     // all of it is in the audit log
     await machine.locator("button:has-text('Audit log')").click();

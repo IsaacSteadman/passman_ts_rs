@@ -92,8 +92,8 @@ Besides passwords, MFA keys and passkeys, a password cell can hold:
   `sign-efi-sig-list -i` takes to finish a signed UEFI variable update.
 
 Like every secret in the vault they're encrypted, synced, shared, merged,
-kept in the history and exported. Columns of them aren't taken for a
-login's password.
+kept in the history and exported (and in encrypted backups). Columns of them
+aren't taken for a login's password.
 
 ## Boot key release
 

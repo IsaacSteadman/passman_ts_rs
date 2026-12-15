@@ -682,8 +682,11 @@
             <form name="backup">
               <p class="pm-device-status">
                 <strong>Encrypted backup.</strong> Your tables (not the history)
-                in a file protected by a password you choose. It can be imported
-                into any Passman account.
+                in a file protected by a password you choose, including key
+                cells such as disk keys. It can be imported into any Passman
+                account. Boot key release machines (and their release keys)
+                aren't in it: after restoring, enroll them again and put the
+                new release key in their boot images.
               </p>
               <div class="pm-form-field">
                 <label for="backup-pass">Backup password</label>

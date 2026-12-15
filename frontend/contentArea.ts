@@ -61,6 +61,8 @@ export interface ContentAreaHandle {
   /** Replaces the boot release machines in the vault and saves it; true
    *  once the server has the change. */
   setBoot(boot: BootData): Promise<boolean>;
+  /** The boot release machines as last saved on the server. */
+  getSavedBoot(): BootData | null;
   /** Replaces the sharing identity and contacts in the vault and saves it;
    *  true once the server has the change. */
   setSharing(sharing: SharingData): Promise<boolean>;
@@ -1527,6 +1529,10 @@ export function initContentArea(
       currentData.boot = structuredClone(boot);
       await saveVault();
       return valuesEqual(baseData?.boot, boot);
+    },
+
+    getSavedBoot(): BootData | null {
+      return baseData?.boot ?? null;
     },
 
     isRemembered(): boolean {

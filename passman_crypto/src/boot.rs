@@ -474,10 +474,16 @@ impl MachinePolicy {
             self.pcr_sets.len() <= MAX_PCR_SETS,
             "at most {MAX_PCR_SETS} approved PCR sets"
         );
+        let mut names = BTreeSet::new();
         for set in &self.pcr_sets {
             ensure!(
                 !set.name.is_empty() && set.name.len() <= 64,
                 "a PCR set needs a name of up to 64 characters"
+            );
+            ensure!(
+                names.insert(set.name.as_str()),
+                "two PCR sets are named {:?}",
+                set.name
             );
             for (index, value) in &set.values {
                 ensure!(*index < PCR_COUNT, "PCR {index} doesn't exist");
@@ -1401,6 +1407,25 @@ mod tests {
         // not covering an enforced PCR
         let (_, partial) = sim::request(&tpm, &dk, "rm4a", &nonce, &[0, 2, 4], &[id]).unwrap();
         assert!(check_request(&policy, &partial).is_err());
+    }
+
+    #[test]
+    fn policies_are_checked() {
+        let (_, _, _, _, policy) = setup();
+        // a set may hold PCRs that aren't enforced (yet)
+        let mut more = policy.clone();
+        more.pcr_sets[0].values.insert(1, hex(&[1; 32]));
+        more.check().unwrap();
+        // but must have every enforced one
+        let mut missing = policy.clone();
+        missing.enforced_pcrs.push(1);
+        assert!(missing.check().is_err());
+        more.enforced_pcrs.push(1);
+        more.check().unwrap();
+        // set names are unique
+        let mut twice = policy.clone();
+        twice.pcr_sets.push(twice.pcr_sets[0].clone());
+        assert!(twice.check().unwrap_err().to_string().contains("named"));
     }
 
     #[test]
