@@ -1,0 +1,281 @@
+import { test, expect, type Page, type Response } from "@playwright/test";
+import { execFile, spawn } from "node:child_process";
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+
+/** Keys in the vault and boot key release, with a simulated machine
+ *  (examples/boot_sim.rs: build it with
+ *  `cargo build --release --example boot_sim`). */
+const START = "/?server_pass=test";
+const PASSWORD = "correct horse";
+const SIM = path.resolve("target/release/examples/boot_sim");
+const SERVER = "http://localhost:8080";
+
+const run = promisify(execFile);
+
+function uniqueUsername(): string {
+  return `b${Date.now()}${Math.floor(Math.random() * 1e6)}`;
+}
+
+async function registerAndLogin(page: Page, username: string): Promise<void> {
+  await page.goto(START);
+  await page.waitForLoadState("networkidle");
+  await page.click("#login .pm-auth-tab:has-text('Register')");
+  await page.fill("#register input[name='username']", username);
+  await page.fill("#register input[name='new_pass']", PASSWORD);
+  await page.fill("#register input[name='confirm_new_pass']", PASSWORD);
+  await page.click("#register input[name='submit']");
+  await expect(page.locator("#error-panel")).toContainText("Account created");
+  await page.goto(START);
+  await page.waitForLoadState("networkidle");
+  await page.fill("#login-username", username);
+  await page.fill("#login-password", PASSWORD);
+  await page.click("#login input[name='submit']");
+  await expect(page.locator("#content")).toBeVisible();
+}
+
+async function saved(page: Page, action: () => Promise<void>): Promise<void> {
+  const ok = page.waitForResponse(
+    (r: Response) =>
+      r.url().includes("/pass-table?") &&
+      r.request().method() === "PUT" &&
+      r.status() === 200,
+  );
+  await action();
+  await ok;
+}
+
+/** A table with a password column "Keys" and one row; its cell. */
+async function keyTable(page: Page) {
+  await saved(page, () => page.click("button:has-text('Add Table')"));
+  await saved(page, async () => {
+    await page.click(".pm-card-header button:has-text('Add Column')");
+    await page.fill(".pm-modal input[type='text']", "Keys");
+    await page.locator(".pm-modal select").selectOption("password");
+    await page.click(".pm-modal button:has-text('Add Column')");
+  });
+  await saved(page, () =>
+    page.click(".pm-card-header button:has-text('Add Row')"),
+  );
+  return page.locator("td.pm-td-data").first();
+}
+
+/** Ends editing a cell by clicking elsewhere, which saves it. */
+async function leaveCell(page: Page): Promise<void> {
+  await saved(page, () => page.locator(".pm-section-label").first().click());
+}
+
+/** A simulated boot, running until the owner answers. */
+function boot(args: string[]): Promise<{ code: number; out: unknown }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(SIM, ["boot", ...args, "--server", SERVER]);
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (d: Buffer) => (stdout += d.toString()));
+    child.stderr.on("data", (d: Buffer) => (stderr += d.toString()));
+    child.on("error", reject);
+    child.on("close", (code) => {
+      try {
+        resolve({ code: code ?? -1, out: JSON.parse(stdout) });
+      } catch {
+        reject(new Error(`boot_sim: ${stdout}\n${stderr}`));
+      }
+    });
+  });
+}
+
+/** Waits until the request from the simulated machine shows (checking for
+ *  requests now and then, as the panel would by itself). */
+async function pendingRequest(page: Page) {
+  const card = page.locator(".pm-boot-request[data-status='pending']");
+  await expect(async () => {
+    await page.click("button[name='refresh-requests']");
+    await expect(card).toHaveCount(1, { timeout: 1000 });
+  }).toPass({ timeout: 30_000 });
+  return card;
+}
+
+test.describe("Boot key release", () => {
+  test.setTimeout(180_000);
+
+  test("a machine gets its disk key only when approved here", async ({
+    page,
+  }) => {
+    const dir = await mkdtemp(path.join(tmpdir(), "passman-boot-"));
+    const state = path.join(dir, "machine.json");
+    const machineId = `m-${Date.now()}`;
+    page.on("dialog", (dialog) => void dialog.accept("not this time"));
+    await registerAndLogin(page, uniqueUsername());
+
+    // a 512-bit disk key in a table
+    const cell = await keyTable(page);
+    await cell.focus();
+    await cell.press("Enter");
+    await cell.locator("select").selectOption("symmetric-key");
+    await cell.locator("button[name='setup-key']").click();
+    const dialog = page.locator(".pm-modal");
+    await dialog.locator("input[name='key-label']").fill("Disk key");
+    await dialog.locator("select[name='key-size']").selectOption("64");
+    await dialog.locator("button[name='generate-key']").click();
+    await expect(dialog.locator("[name='key-status']")).toContainText(
+      "512-bit key, id",
+    );
+    await dialog.locator("button[name='save-key']").click();
+    await leaveCell(page);
+    await expect(cell).toContainText("Disk key · 512-bit key · id");
+    // the key itself is only shown on asking
+    await cell.locator("button[name='export-key']").click();
+    await expect(page.locator(".pm-modal code[name='key-hex']")).not.toContainText(
+      /[0-9a-f]{16}/,
+    );
+    await page.click(".pm-modal button:has-text('Show')");
+    const diskKey = (await page
+      .locator(".pm-modal code[name='key-hex']")
+      .textContent())!;
+    expect(diskKey).toMatch(/^[0-9a-f]{128}$/);
+    await page.click(".pm-modal button[name='close']");
+
+    // enroll the machine
+    const { stdout: enrollment } = await run(SIM, [
+      "enroll",
+      "--state",
+      state,
+      "--id",
+      machineId,
+    ]);
+    await page.click("button[name='enroll-machine']");
+    await page.fill(".pm-modal textarea[name='enrollment']", enrollment);
+    const box = page.locator(".pm-modal input[name='disk-key']");
+    const keyId = (await box.getAttribute("value"))!;
+    await box.check();
+    const registered = page.waitForResponse(
+      (r) =>
+        r.url().includes(`/boot/v1/machines/${machineId}`) &&
+        r.request().method() === "PUT",
+    );
+    await saved(page, () =>
+      page.click(".pm-modal button[name='submit-enrollment']"),
+    );
+    expect((await registered).status()).toBe(204);
+    const machine = page.locator(`.pm-boot-machine[data-machine='${machineId}']`);
+    await expect(machine).toBeVisible();
+    await machine.locator("summary").click();
+    await expect(machine).toContainText("Disk key");
+    await expect(machine).not.toContainText("not registered");
+    const download = page.waitForEvent("download");
+    await machine.locator("button[name='download-vk']").click();
+    const vk = path.join(dir, "vk.pub");
+    await (await download).saveAs(vk);
+    const sim = ["--state", state, "--vk", vk, "--key-id", keyId];
+
+    // a normal boot, approved
+    let booting = boot(sim);
+    let card = await pendingRequest(page);
+    await expect(card.locator("[name='check-ok']")).toBeVisible();
+    await expect(card.locator("[name='pcr-match']")).toContainText(
+      'match the approved set "enrolled"',
+    );
+    await card.locator("button[name='approve']").click();
+    let result = await booting;
+    expect(result.code).toBe(0);
+    expect(result.out).toEqual({
+      status: "approved",
+      keys: [{ keyId, key: diskKey }],
+    });
+
+    // a new boot image: the PCRs differ, and approving can trust them
+    booting = boot([...sim, "--change-pcr", "4"]);
+    card = await pendingRequest(page);
+    await expect(card.locator("[name='pcr-match']")).toContainText(
+      "match no approved set",
+    );
+    await expect(card.locator("button[name='approve']")).toBeEnabled();
+    await card.locator("button[name='approve-trust']").click();
+    result = await booting;
+    expect(result.code).toBe(0);
+    await expect(machine).toContainText('Approved PCR set "approved');
+    // and the next boot with them matches
+    booting = boot([...sim, "--change-pcr", "4"]);
+    card = await pendingRequest(page);
+    await expect(card.locator("[name='pcr-match']")).toContainText(
+      'match the approved set "approved',
+    );
+
+    // denied
+    await card.locator("button[name='deny']").click();
+    result = await booting;
+    expect(result.code).toBe(2);
+    expect(result.out).toEqual({ status: "denied", reason: "not this time" });
+
+    // all of it is in the audit log
+    await machine.locator("button:has-text('Audit log')").click();
+    const audit = page.locator(".pm-modal table");
+    for (const event of ["registered", "request", "approved", "delivered", "updated", "denied"])
+      await expect(audit).toContainText(event);
+  });
+
+  test("a key pair signs files and exports its certificate", async ({
+    page,
+  }) => {
+    const dir = await mkdtemp(path.join(tmpdir(), "passman-keys-"));
+    await registerAndLogin(page, uniqueUsername());
+    const cell = await keyTable(page);
+    await cell.focus();
+    await cell.press("Enter");
+    await cell.locator("select").selectOption("key-pair");
+    await cell.locator("button[name='setup-key']").click();
+    const dialog = page.locator(".pm-modal");
+    await dialog.locator("input[name='key-label']").fill("RM4A db");
+    await dialog.locator("select[name='key-algorithm']").selectOption("rsa-2048");
+    await dialog.locator("button[name='generate-key']").click();
+    await expect(dialog.locator("[name='key-status']")).toContainText(
+      "RSA 2048 key, public key SHA-256",
+    );
+    await dialog.locator("input[name='cert-cn']").fill("RM4A test db");
+    await dialog.locator("button[name='self-sign']").click();
+    await expect(dialog.locator("[name='cert-status']")).toContainText(
+      "CN=RM4A test db",
+    );
+    await dialog.locator("button[name='save-key']").click();
+    await leaveCell(page);
+    await expect(cell).toContainText("RM4A db · RSA 2048");
+
+    // sign a file (CMS, as UEFI variable updates use)
+    const file = path.join(dir, "PK.esl");
+    await writeFile(file, "a signature list to sign");
+    await cell.locator("button[name='sign-file']").click();
+    const chooser = page.waitForEvent("filechooser");
+    const download = page.waitForEvent("download");
+    await page.click(".pm-modal button[name='choose-file']");
+    await (await chooser).setFiles(file);
+    const signature = path.join(dir, "PK.p7s");
+    await (await download).saveAs(signature);
+    await page.click(".pm-modal button[name='close']");
+    await cell.locator("button[name='export-key']").click();
+    const certDownload = page.waitForEvent("download");
+    await page.click(".pm-modal button:has-text('Certificate (PEM)')");
+    const cert = path.join(dir, "db.crt");
+    await (await certDownload).saveAs(cert);
+    expect(await readFile(cert, "utf8")).toContain("BEGIN CERTIFICATE");
+    const { stderr } = await run("openssl", [
+      "cms",
+      "-verify",
+      "-binary",
+      "-inform",
+      "DER",
+      "-in",
+      signature,
+      "-content",
+      file,
+      "-CAfile",
+      cert,
+      "-purpose",
+      "any",
+      "-out",
+      "/dev/null",
+    ]);
+    expect(stderr).toContain("Verification successful");
+  });
+});

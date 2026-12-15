@@ -1,0 +1,212 @@
+# Boot key release
+
+A machine whose disks are encrypted with a key kept only in a Passman vault
+(RM4A, see its `docs/crypto/key-release-protocol.md`) asks for the key on
+every boot. Its owner sees the request in the web app (and as a push
+notification), with what the machine's TPM says it booted, and approves or
+denies it. The key travels from the owner's browser to the machine encrypted
+to a one-time key the machine made for that boot; the server only passes
+messages and never sees it.
+
+The code is in `passman_crypto/src/boot.rs` (shared by the server, the
+browser through WebAssembly, and the machine's side), `src/boot.rs` and
+`src/routes/boot.rs` (the server) and `frontend/bootRelease.ts` (the web
+app). `examples/boot_sim.rs` is a simulated machine.
+
+## Keys
+
+| Key              | What it is                                                 | Where it lives                                                                             |
+| ---------------- | ---------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| disk key         | the symmetric key (64 bytes for RM4A)                      | a *Symmetric key* cell in the owner's vault                                                |
+| key id           | first 16 bytes of HMAC-SHA3-256(disk key, "rm4a key-id v1") | the disk's header; names the key without revealing it                                      |
+| AK               | the TPM's attestation key (P-256 or RSA ≥ 2048)            | the TPM; its public key in the enrollment                                                  |
+| DK               | device key, Ed25519 + ML-DSA-65                            | sealed to the machine's TPM; public key in the enrollment                                  |
+| VK               | release key, Ed25519 + ML-DSA-65                           | its secret in the owner's vault (`boot.machines[id].vkSecret`); its public key in the UKI  |
+| one-time key     | ML-KEM-768 + X25519                                        | the machine's memory, one per request                                                      |
+
+A hybrid (DK, VK) key is made from a 32-byte secret: HKDF-SHA3-256 with
+salt `rm4a hybrid signing key v1` gives the Ed25519 secret (info `ed25519`)
+and the ML-DSA-65 seed (info `ml-dsa-65`). Its public key is a version byte
+`0x01`, then Ed25519's 32 bytes, then ML-DSA-65's 1952 (1985 bytes in all).
+A signature is Ed25519's 64 bytes then ML-DSA-65's 3309; Ed25519 signs
+`context ‖ 0x00 ‖ message`, ML-DSA-65 signs `message` with `context` as its
+FIPS 204 context string, and both must verify. A key's fingerprint is
+SHA3-256("rm4a key fingerprint v1\0" ‖ public key), in hex.
+
+The one-time public key is ML-KEM-768's encapsulation key (1184 bytes) then
+the X25519 public key (32).
+
+## Enrolling a machine
+
+When it's installed, the machine prints its enrollment:
+
+```json
+{
+  "v": 1,
+  "machineId": "rack-1",
+  "akPublicKey": "-----BEGIN PUBLIC KEY----- … (or base64url DER)",
+  "dkPublicKey": "<base64url, 1985 bytes>",
+  "ekCertificates": ["-----BEGIN CERTIFICATE----- …"],
+  "pcrs": { "bank": "sha256", "values": { "0": "<hex>", "2": "<hex>", … } }
+}
+```
+
+A machine id is 1 to 63 lowercase letters, digits and dashes, not starting
+with a dash. In the web app, *Boot Key Release → Enroll machine…* takes this,
+the symmetric key cells it may be sent, and a name for its PCR values. The
+browser makes the VK, keeps the machine (policy, VK secret, EK certificates)
+in the vault, and registers the policy on the server:
+
+```json
+{
+  "machineId": "rack-1",
+  "akPublicKey": "<base64url DER>",
+  "dkPublicKey": "<base64url>",
+  "vkPublicKey": "<base64url>",
+  "enforcedPcrs": [0, 2, 4, 7, 11],
+  "pcrSets": [{ "name": "enrolled", "values": { "0": "<hex>", … } }],
+  "keyIds": ["<hex>"]
+}
+```
+
+*Download VK* saves VK's public key (the 1985 raw bytes) for the machine's
+boot image. A machine has 1 to 4 disk keys and up to 16 approved PCR sets;
+every set must have a value for each enforced PCR.
+
+## A boot
+
+1. `POST /boot/v1/challenge` `{"machineId": "rack-1"}` →
+   `{"nonce": "<base64url, 32 bytes>", "expiresInSecs": 300}`. A nonce is
+   good for one request, for 5 minutes.
+2. The machine makes a one-time key, has its TPM quote the SHA-256 PCR bank
+   (RM4A's: 0, 1, 2, 4, 7, 11) with qualifying data
+   SHA3-256("rm4a-q" ‖ nonce ‖ one-time public key), and signs the request
+   with DK (context `rm4a-release-req-v1`). What's signed is the frames
+   (each a 4-byte little-endian length, then the bytes) of: the machine id,
+   the nonce, the one-time public key, the TPMS_ATTEST, the TPMT_SIGNATURE,
+   `sha256`, the PCRs (frames of index byte ‖ 32-byte value, in index order)
+   and the key ids (concatenated).
+3. `POST /boot/v1/request`:
+
+   ```json
+   {
+     "machineId": "rack-1",
+     "nonce": "<base64url>",
+     "ephemeralKey": "<base64url, 1216 bytes>",
+     "quote": { "attest": "<base64url>", "signature": "<base64url>" },
+     "pcrs": { "bank": "sha256", "values": { "0": "<hex>", … } },
+     "keyIds": ["<hex>"],
+     "signature": "<base64url>"
+   }
+   ```
+
+   The server checks it against the registered policy (DK's signature, the
+   quote's signature by AK, that the quote is of this nonce and one-time key,
+   that the PCR values are the ones quoted and cover the enforced PCRs, that
+   only this machine's keys are asked for) and answers `202
+   {"status": "pending", "nonce": …}`. PCRs that match no approved set don't
+   make it fail: the owner is shown the difference. A newer request from the
+   same machine replaces its pending ones.
+4. The owner is notified, and the web app shows the request. The browser
+   checks it again with the policy from the vault (not the server's copy) and
+   shows which approved set the PCRs match, or the closest and how each PCR
+   differs. *Approve* sends the keys; *Approve and trust these PCRs* also
+   adds the request's values as an approved set (after a kernel or firmware
+   update); *Deny* asks for a reason, which the machine is shown.
+5. Approving, the browser encapsulates to the one-time key (ML-KEM-768's
+   ciphertext `ctKem`, and `ctX`, a fresh X25519 public key), derives the AES
+   key as HKDF-SHA3-256(no salt, ss_kem ‖ ss_x, info = frames of
+   `rm4a-release-v1`, nonce, one-time public key, ctKem, ctX), encrypts each
+   disk key with AES-256-GCM (nonce: 8 zero bytes then the key's index as a
+   big-endian u32; AAD: frames of nonce, machine id, key id), and signs with
+   VK (context `rm4a-release-resp-v1`) the frames of machine id, nonce, ctKem,
+   ctX and the keys (frames of the frames of key id and ciphertext). The
+   server checks VK's signature before passing it on.
+6. `GET /boot/v1/result/{nonce}?wait=55` waits up to 55 seconds for the
+   answer, then gives one of:
+
+   ```json
+   {"status": "pending"}
+   {"status": "approved", "response": {"ctKem": "…", "ctX": "…", "keys": [{"keyId": "<hex>", "ciphertext": "<base64url>"}], "signature": "…"}}
+   {"status": "denied", "reason": "not this time"}
+   {"status": "expired"}
+   ```
+
+   The machine checks VK's signature with the public key in its boot image,
+   decapsulates, decrypts, and checks each key against its id. A request
+   expires after 10 minutes unanswered; an answer can be fetched for 5
+   minutes after it's given.
+
+Failures are `{"type": "E_…", "message": …}`. An unknown machine or nonce,
+or a request that fails the checks (`E_REFUSED`), counts as a failed login
+for the client's IP in the rate limiter, so machine ids can't be found by
+guessing and the endpoints can't be used to make the server do much work.
+
+The owner's routes take the account's credentials like the rest of the API:
+`GET /boot/v1/machines`, `PUT` and `DELETE /boot/v1/machines/{id}`,
+`GET /boot/v1/machines/{id}/audit`, `GET /boot/v1/requests`,
+`POST /boot/v1/requests/{nonce}/approve` (the response above) and
+`POST /boot/v1/requests/{nonce}/deny` `{"reason": …}`.
+
+## Notifications
+
+A boot request is pushed to every device where the owner turned on
+notifications (*Boot Key Release → Notifications*), with the Web Push API,
+so it works in browsers and installed web apps that support it (Chrome,
+Edge, Firefox, and Safari on macOS, and on iOS 16.4 and later for the web app
+added to the home screen). The Android app's web view doesn't do Web Push;
+use a browser on the phone for notifications.
+
+Notifications are end-to-end encrypted twice:
+
+- **Post-quantum, by Passman.** When a device subscribes, it makes an X-Wing
+  (ML-KEM-768 + X25519) key and sends the public half; the server
+  encapsulates to it and keeps only the shared secret, from which both derive
+  the notification key (HKDF-SHA256, salt `passman push v1`, info the
+  subscription id). The device keeps the key in IndexedDB as a
+  non-extractable WebCrypto key. Every notification is
+  AES-256-GCM-encrypted with it (AAD: the subscription id) before it leaves
+  the server.
+- **By Web Push** (RFC 8291, `aes128gcm`, with VAPID, RFC 8292), so the push
+  service (Google's, Mozilla's, Apple's, Microsoft's) only sees ciphertext
+  of a fixed size.
+
+The notification says which machine, when, from which IP, and whether its
+PCRs match an approved set. Its *Deny* button denies the request without
+unlocking the vault (with a single-use token in the notification); approving
+always opens the app, as only the unlocked vault holds the disk key and VK.
+
+Push is off unless `PushContact` is set in `config.json` (a `mailto:` or
+`https://` contact for the push services, sent in VAPID's `sub`). The server
+only sends to the push services in `PushHosts` (`fcm.googleapis.com`,
+`updates.push.services.mozilla.com`, `*.push.apple.com`,
+`*.notify.windows.com` by default), so it can't be made to send requests
+elsewhere. Its VAPID key is kept in `server_data/.push/vapid.json`.
+
+## Trying it
+
+```sh
+cargo build --release --example boot_sim
+B=target/release/examples/boot_sim
+$B enroll --state sim.json --id rack-1 > enrollment.json   # paste into "Enroll machine…"
+# after enrolling: "Download VK" in the machine's card saves rack-1-vk.pub
+$B boot --state sim.json --server http://localhost:8080 --vk rack-1-vk.pub --key-id <hex>
+$B boot … --change-pcr 4   # as after a kernel update: the PCRs won't match
+```
+
+`boot` waits for the owner, then prints `{"status": "approved", "keys": …}`
+and exits 0, or prints the denial or error and exits 2. `tests/boot.spec.ts`
+runs through enrolling, approving, a PCR change and denying with it.
+
+## Limitations
+
+- **AK isn't proven to be in the TPM.** The enrollment's AK is trusted as the
+  owner pastes it (from the machine's console, at install); there's no
+  `TPM2_ActivateCredential` exchange with the EK. The EK certificates are
+  kept for reference only.
+- **Intrusion state** isn't reported yet (RM4A iteration 2); the request
+  view says so.
+- **AK and the TLS certificate are classical** (ECC or RSA). DK's ML-DSA-65
+  signature over the whole request, the ML-KEM-768 key exchange and VK's
+  ML-DSA-65 signature are what protect against a quantum attacker; DK is
+  sealed to the same PCRs the quote covers.

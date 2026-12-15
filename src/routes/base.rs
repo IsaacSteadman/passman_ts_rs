@@ -1,4 +1,6 @@
 use crate::{
+    boot::BootRegistry,
+    push::PushService,
     rate_limit::{AuthOutcome, RateLimiter},
     server_policy::{PolicyParams, PolicyStorage},
     shared_vaults::SharedVaults,
@@ -90,6 +92,8 @@ pub struct AppState {
     pub rate_limiter: Arc<RateLimiter>,
     /// KiB of shared vault uploads that may be held in memory at once.
     pub upload_budget: Arc<Semaphore>,
+    pub boot: BootRegistry,
+    pub push: Arc<PushService>,
 }
 
 fn auth_error(password_header_name: &str) -> HttpResponse {

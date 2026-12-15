@@ -84,7 +84,12 @@ function passwordColumn(table: PassTableData) {
       c.type === "password" &&
       !MFA_LABEL.test(normalize(c.label)) &&
       !isPasskeyColumn(c) &&
-      !c.data.some((cell) => cell.type === "mfa-key"),
+      !c.data.some(
+        (cell) =>
+          cell.type === "mfa-key" ||
+          cell.type === "symmetric-key" ||
+          cell.type === "key-pair",
+      ),
   );
   return columns.find((c) => /pass/.test(normalize(c.label))) ?? columns[0];
 }
@@ -118,7 +123,7 @@ export function loginsIn(
           else if (cell.type === "passkey") {
             const passkey = decodePasskey(cell.value);
             if (passkey != null) passkeys.push(passkey);
-          } else password ||= cell.value;
+          } else if (cell.type === "password") password ||= cell.value;
         }
       }
       const username =

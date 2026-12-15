@@ -624,6 +624,8 @@ mod tests {
             server_access_password: "root".to_string(),
             rate_limit: Default::default(),
             max_buffered_upload_bytes: 1 << 20,
+            push_contact: None,
+            push_hosts: Vec::new(),
         };
         PolicyStorage::new(dir, config).await.unwrap().0
     }

@@ -11,6 +11,10 @@ fn default_max_buffered_upload_bytes() -> u64 {
     256 * 1024 * 1024
 }
 
+fn default_push_hosts() -> Vec<String> {
+    crate::push::default_push_hosts()
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 #[cfg_attr(feature = "tsbindings", derive(ts_rs::TS))]
 #[serde(rename_all = "PascalCase")]
@@ -36,6 +40,17 @@ pub struct ServerConfig {
     #[serde(default = "default_max_buffered_upload_bytes")]
     #[cfg_attr(feature = "tsbindings", ts(type = "number"))]
     pub max_buffered_upload_bytes: u64,
+    /// Who push services can contact about this server's notifications (a
+    /// `mailto:` or `https:` URL, e.g. the server's own address). Push
+    /// notifications are off without one.
+    #[serde(default)]
+    #[cfg_attr(feature = "tsbindings", ts(skip))]
+    pub push_contact: Option<String>,
+    /// Push services notifications may be sent to (`*.` matches
+    /// subdomains); the browsers' own by default.
+    #[serde(default = "default_push_hosts")]
+    #[cfg_attr(feature = "tsbindings", ts(skip))]
+    pub push_hosts: Vec<String>,
 }
 
 impl ServerConfig {

@@ -12,6 +12,8 @@ import { initLockScreen } from "./lockScreen";
 import { initPassgenPanel } from "./passgenPanel";
 import { initImportExportPanel } from "./importExportPanel";
 import { initSharedVaultsPanel } from "./sharedVaults";
+import { initBootPanel } from "./bootRelease";
+import { closeDialogs } from "./dialog";
 import { accountId } from "./deviceStore";
 import { prepareForVault } from "./vaultTransfer";
 import { initTheme } from "./theme";
@@ -105,6 +107,8 @@ document.addEventListener("DOMContentLoaded", async () => {
       passgenHandle.clear();
       importExportHandle.clear();
       sharedVaultsHandle.clear();
+      bootHandle.clear();
+      closeDialogs();
       contentDiv.style.display = "none";
       loginDiv.style.display = "";
       if (authWrap) authWrap.style.display = "";
@@ -152,11 +156,22 @@ document.addEventListener("DOMContentLoaded", async () => {
     },
   });
 
+  const bootHandle = initBootPanel(
+    document.getElementById("boot-release") as HTMLElement,
+    {
+      getSession: () => contentHandle.getSession(),
+      getBoot: () => contentHandle.getBoot(),
+      setBoot: (boot) => contentHandle.setBoot(boot),
+      getTables: () => contentHandle.getCurrentData()?.tables ?? null,
+    },
+  );
+
   const onLogin = (result: LoginResult) => {
     errorPanel.textContent = "";
     if (authWrap) authWrap.style.display = "none";
     contentHandle.show(result);
     sharedVaultsHandle.show();
+    bootHandle.show();
   };
   initLoginArea(errorPanel, onLogin);
   const lockScreen = initLockScreen(errorPanel, onLogin);

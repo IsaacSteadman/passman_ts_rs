@@ -16,18 +16,21 @@ default = ["tsbindings"]
 actix-files = "0.6"
 actix-web = "4.12.1"
 anyhow = "1.0.100"
-awc = "3"
+awc = { version = "3", features = ["rustls-0_23"] }
 base64 = "0.23.1"
 async-stream = "0.3.6"
 futures-util = "0.3.31"
 passman_crypto = { path = "passman_crypto" }
 percent-encoding = "2.3.2"
-serde = "1.0.228"
+serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
 sha2 = "0.10"
 subtle = "2.6.1"
 tokio = { version = "1.48.0", features = ["full"] }
 ts-rs = { version = "11.0.0", optional = true }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-native-certs = "0.8"
+getrandom = "0.4"
 
 [dev-dependencies]
 tempfile = "3"
@@ -42,3 +45,16 @@ opt-level = 3
 # run scripts/patch-crates.sh before building to create this directory
 [patch.crates-io]
 tokio = { path = ".patched-crates/tokio-1.48.0" }
+# RSA key generation and SLH-DSA are far too slow unoptimized
+[profile.dev.package.crypto-bigint]
+opt-level = 3
+[profile.dev.package.crypto-primes]
+opt-level = 3
+[profile.dev.package.rsa]
+opt-level = 3
+[profile.dev.package.slh-dsa]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.ml-dsa]
+opt-level = 3

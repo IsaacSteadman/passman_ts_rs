@@ -1,12 +1,19 @@
+import {
+  type KeyCellType,
+  isKeyCellType,
+  keyCellEditor,
+  renderKeyCell,
+} from "./keyCells";
 import { OTP_PERIOD_SECONDS, generateOtp, otpSecondsRemaining } from "./mfa";
 import { decodePasskey } from "./passkeys";
 
 // ── Data model ────────────────────────────────────────────────────────────────
 
-/** A password, an MFA key, or a passkey (its value is the passkey as JSON,
- *  see passkeys.ts; only made by the apps, never typed). */
+/** A password, an MFA key, a passkey (its value is the passkey as JSON,
+ *  see passkeys.ts; only made by the apps, never typed), or a key (its value
+ *  is JSON too, see keyCells.ts). */
 export type PasswordCellData = {
-  type: "mfa-key" | "password" | "passkey";
+  type: "mfa-key" | "password" | "passkey" | KeyCellType;
   value: string;
 };
 export type LinkCellData = { url: string; text?: string };
@@ -116,11 +123,48 @@ export type SharingData = {
   accepted?: Record<string, number>;
 };
 
+/** An approved set of PCR values (PCR index → hex SHA-256 value). */
+export type PcrSet = { name: string; values: Record<string, string> };
+
+/** What the server checks a machine's boot requests against (see
+ *  `boot::MachinePolicy`); public. */
+export type MachinePolicy = {
+  machineId: string;
+  /** The TPM attestation key: PEM, or SubjectPublicKeyInfo DER in
+   *  base64url. */
+  akPublicKey: string;
+  /** The machine's device key, hybrid Ed25519 + ML-DSA-65 (base64url). */
+  dkPublicKey: string;
+  /** This vault's release key for the machine, the same kind (base64url). */
+  vkPublicKey: string;
+  enforcedPcrs: number[];
+  pcrSets: PcrSet[];
+  /** The disk keys it may ask for, by id (hex). */
+  keyIds: string[];
+};
+
+/** A machine whose disk keys this vault releases at boot. */
+export type BootMachine = {
+  policy: MachinePolicy;
+  /** The release key's secret (base64url). Its public half is built into
+   *  the machine's signed boot image, so only this vault can answer it. */
+  vkSecret: string;
+  /** From the machine's enrollment, for reference. */
+  ekCertificates?: string[];
+  created: string;
+  updated: string;
+};
+
+export type BootData = { machines: BootMachine[] };
+
 export type VaultRoot = {
   tables: PassTableData[];
   history: HistoryEntry[];
   /** Only in a user's own vault, once they've set up sharing. */
   sharing?: SharingData;
+  /** Only in a user's own vault, once they've enrolled a machine for boot
+   *  key release. */
+  boot?: BootData;
   /** Counts up with every save, so a device holding a copy can tell when
    *  the server sends an older one (see `checkNotOlder`). */
   revision?: number;
@@ -358,13 +402,18 @@ function renderLinkEdit(td: HTMLTableCellElement, data: LinkCellData) {
 
 function renderPasswordEdit(td: HTMLTableCellElement, data: PasswordCellData) {
   const select = document.createElement("select");
-  const optPassword = document.createElement("option");
-  optPassword.value = "password";
-  optPassword.text = "Password";
-  const optMfa = document.createElement("option");
-  optMfa.value = "mfa-key";
-  optMfa.text = "MFA Key";
-  select.append(optPassword, optMfa);
+  const options: [PasswordCellData["type"], string][] = [
+    ["password", "Password"],
+    ["mfa-key", "MFA Key"],
+    ["symmetric-key", "Symmetric key"],
+    ["key-pair", "Key pair"],
+  ];
+  for (const [value, text] of options) {
+    const option = document.createElement("option");
+    option.value = value;
+    option.text = text;
+    select.append(option);
+  }
   // a passkey can't be typed: it stays as it is, or the cell becomes a
   // password or MFA key instead (and the passkey is in the history)
   const passkey = data.type === "passkey";
@@ -378,19 +427,39 @@ function renderPasswordEdit(td: HTMLTableCellElement, data: PasswordCellData) {
 
   const input = document.createElement("input");
   input.type = data.type === "mfa-key" ? "text" : "password";
-  input.value = passkey ? "" : data.value;
+  input.value =
+    passkey || isKeyCellType(data.type) ? "" : data.value;
 
   const errorSpan = document.createElement("span");
   errorSpan.className = "pm-field-error";
 
+  // the key editors, made when their type is first chosen (each keeps its
+  // key while the other type is chosen)
+  const keyHolder = document.createElement("div");
+  const keyEditors = new Map<KeyCellType, HTMLElement>();
+
   function updateValidation() {
-    input.hidden = select.value === "passkey";
-    if (select.value === "mfa-key") {
+    const type = select.value;
+    const hide = type === "passkey" || isKeyCellType(type);
+    // hiding the input while it has focus would end editing (focusout)
+    if (hide && document.activeElement === input) select.focus();
+    input.hidden = hide;
+    if (type === "mfa-key") {
       input.type = "text";
       errorSpan.textContent = validateMfaKey(input.value) ?? "";
     } else {
       input.type = "password";
       errorSpan.textContent = "";
+    }
+    for (const [keyType, editor] of keyEditors) editor.hidden = keyType !== type;
+    if (isKeyCellType(type) && !keyEditors.has(type)) {
+      const { element } = keyCellEditor(
+        type,
+        data.type === type ? data.value : "",
+      );
+      element.dataset.keyType = type;
+      keyEditors.set(type, element);
+      keyHolder.append(element);
     }
   }
 
@@ -398,7 +467,7 @@ function renderPasswordEdit(td: HTMLTableCellElement, data: PasswordCellData) {
   select.addEventListener("change", updateValidation);
   input.addEventListener("input", updateValidation);
 
-  td.append(select, input, errorSpan);
+  td.append(select, input, errorSpan, keyHolder);
 }
 
 function renderColCellEdit(
@@ -432,6 +501,13 @@ function unRenderColCellEdit(
     const input = td.getElementsByTagName("input")[0];
     // a passkey left as it is is kept
     if (select.value === "passkey") return;
+    if (isKeyCellType(select.value)) {
+      const keyInput = td.querySelector<HTMLInputElement>(
+        `[data-key-type="${select.value}"] input[name=key-value]`,
+      );
+      col.data[rowIndex] = { type: select.value, value: keyInput?.value ?? "" };
+      return;
+    }
     col.data[rowIndex] = {
       type: select.value as "password" | "mfa-key",
       value: input.value,
@@ -501,6 +577,10 @@ function renderPassword(td: HTMLTableCellElement, data: PasswordCellData) {
   }
   if (data.type === "passkey") {
     renderPasskey(td, data.value);
+    return;
+  }
+  if (isKeyCellType(data.type)) {
+    renderKeyCell(td, data.type, data.value);
     return;
   }
   const span = document.createElement("span");
@@ -773,9 +853,10 @@ function makeCellEditable(
 
       function onFocusOut(e: FocusEvent) {
         // Ignore focus moves that stay inside the same cell (e.g. select→input
-        // in password cells).
+        // in password cells), or go to a dialog the cell opened (a key's).
         if (e.relatedTarget instanceof Node && td.contains(e.relatedTarget))
           return;
+        if (td.dataset.holdEdit) return;
         commit(false);
       }
 

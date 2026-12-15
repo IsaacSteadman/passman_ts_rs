@@ -10,13 +10,16 @@
 // value is the passkey as JSON with the fields of FIDO's Credential Exchange
 // Format (CXF): it travels with the rest of the vault (sharing, history,
 // merging, exports) like any other secret. The key is P-256 (ES256), which
-// every site that takes passkeys accepts.
+// every site that takes passkeys accepts, unless the site prefers ML-DSA
+// (post-quantum, COSE algorithms -48 to -50): then it's ML-DSA, whose PKCS#8
+// says so.
 //
 // Passkeys are synced (backed up, in WebAuthn's terms) and keep no signature
 // counter: signing in never changes the vault, so it works offline and with
 // read-only shared vaults.
 
 import type { PasswordCellData } from "./PassTable";
+import { wasm } from "./wasm";
 
 export interface Passkey {
   /** Base64url. */
@@ -27,7 +30,7 @@ export interface Passkey {
   userDisplayName: string;
   /** The site's id for the account (base64url), returned when signing in. */
   userHandle: string;
-  /** The private key: base64url PKCS#8 (P-256). */
+  /** The private key: base64url PKCS#8 (P-256 or ML-DSA). */
   key: string;
   /** ISO 8601. */
   created: string;
@@ -35,6 +38,18 @@ export interface Passkey {
 
 /** COSE's ES256: ECDSA with P-256 and SHA-256. */
 export const ES256 = -7;
+/** COSE's ML-DSA algorithms (pure ML-DSA, empty context). */
+export const ML_DSA_44 = -48;
+export const ML_DSA_65 = -49;
+export const ML_DSA_87 = -50;
+
+const ML_DSA: Record<number, { name: string; publicKeySize: number; oid: number }> = {
+  [ML_DSA_44]: { name: "ml-dsa-44", publicKeySize: 1312, oid: 0x11 },
+  [ML_DSA_65]: { name: "ml-dsa-65", publicKeySize: 1952, oid: 0x12 },
+  [ML_DSA_87]: { name: "ml-dsa-87", publicKeySize: 2592, oid: 0x13 },
+};
+/** What Passman can make. */
+const ALGORITHMS = [ES256, ML_DSA_44, ML_DSA_65, ML_DSA_87];
 
 /** What a site asks for when registering a passkey. */
 export interface PasskeyCreation {
@@ -47,6 +62,9 @@ export interface PasskeyCreation {
   };
   /** The hash of the client data, from the platform. */
   clientDataHash: Uint8Array;
+  /** The COSE algorithms the site takes, most preferred first (none: the
+   *  WebAuthn defaults). */
+  algorithms?: number[];
 }
 
 /** The new passkey as the authenticator returns it (base64url). */
@@ -178,7 +196,27 @@ export function rpIdAllowedFor(rpId: string, origin: string): boolean {
 /** Whether a site that accepts the COSE `algorithms` takes Passman's
  *  passkeys. No algorithms means the WebAuthn defaults (ES256 and RS256). */
 export function algorithmSupported(algorithms: number[]): boolean {
-  return algorithms.length === 0 || algorithms.includes(ES256);
+  return algorithms.length === 0 || algorithms.some((a) => ALGORITHMS.includes(a));
+}
+
+/** The algorithm of a new passkey for a site that takes `algorithms`: the
+ *  first Passman can make, so ML-DSA only when the site prefers it. */
+export function passkeyAlgorithm(algorithms: number[] = []): number {
+  return algorithms.find((a) => ALGORITHMS.includes(a)) ?? ES256;
+}
+
+/** The COSE algorithm of a passkey's key (PKCS#8): ML-DSA's object
+ *  identifiers are 2.16.840.1.101.3.4.3.17 to .19. */
+export function keyAlgorithm(pkcs8: Uint8Array): number {
+  const oid = [0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03];
+  for (let i = 0; i + oid.length < Math.min(pkcs8.length, 32); i++) {
+    if (oid.every((b, j) => pkcs8[i + j] === b)) {
+      const last = pkcs8[i + oid.length];
+      for (const [alg, info] of Object.entries(ML_DSA))
+        if (info.oid === last) return Number(alg);
+    }
+  }
+  return ES256;
 }
 
 // ── The authenticator ──────────────────────────────────────────────────────
@@ -209,25 +247,9 @@ export async function createPasskey(
   if (userHandle.length === 0 || userHandle.length > MAX_USER_HANDLE)
     throw new Error("The site's id for the account isn't valid.");
   const credentialId = crypto.getRandomValues(new Uint8Array(16));
-  const keys = (await crypto.subtle.generateKey(ECDSA_P256, true, [
-    "sign",
-    "verify",
-  ])) as CryptoKeyPair;
-  const [pkcs8, raw, spki] = await Promise.all([
-    crypto.subtle.exportKey("pkcs8", keys.privateKey),
-    crypto.subtle.exportKey("raw", keys.publicKey),
-    crypto.subtle.exportKey("spki", keys.publicKey),
-  ]);
-  const point = new Uint8Array(raw);
-  // COSE_Key, in CTAP2's canonical order: kty EC2, alg ES256, crv P-256,
-  // x, y
-  const coseKey = cborMap([
-    [cborInt(1), cborInt(2)],
-    [cborInt(3), cborInt(ES256)],
-    [cborInt(-1), cborInt(1)],
-    [cborInt(-2), cborBytes(point.subarray(1, 33))],
-    [cborInt(-3), cborBytes(point.subarray(33, 65))],
-  ]);
+  const algorithm = passkeyAlgorithm(request.algorithms);
+  const { pkcs8, spki, coseKey } =
+    algorithm === ES256 ? await p256Key() : mlDsaKey(algorithm);
   const authenticatorData = concat(
     await rpIdHash(request.rpId),
     [FLAGS | FLAG_ATTESTED],
@@ -249,7 +271,7 @@ export async function createPasskey(
     username: request.user.name,
     userDisplayName: request.user.displayName,
     userHandle: toBase64Url(userHandle),
-    key: toBase64Url(new Uint8Array(pkcs8)),
+    key: toBase64Url(pkcs8),
     created: new Date().toISOString(),
   };
   return {
@@ -258,10 +280,54 @@ export async function createPasskey(
       credentialId: passkey.credentialId,
       attestationObject: toBase64Url(Uint8Array.from(attestationObject)),
       authenticatorData: toBase64Url(authenticatorData),
-      publicKey: toBase64Url(new Uint8Array(spki)),
-      publicKeyAlgorithm: ES256,
+      publicKey: toBase64Url(spki),
+      publicKeyAlgorithm: algorithm,
     },
   };
+}
+
+type NewKey = { pkcs8: Uint8Array; spki: Uint8Array; coseKey: Cbor };
+
+async function p256Key(): Promise<NewKey> {
+  const keys = (await crypto.subtle.generateKey(ECDSA_P256, true, [
+    "sign",
+    "verify",
+  ])) as CryptoKeyPair;
+  const [pkcs8, raw, spki] = await Promise.all([
+    crypto.subtle.exportKey("pkcs8", keys.privateKey),
+    crypto.subtle.exportKey("raw", keys.publicKey),
+    crypto.subtle.exportKey("spki", keys.publicKey),
+  ]);
+  const point = new Uint8Array(raw);
+  // COSE_Key, in CTAP2's canonical order: kty EC2, alg ES256, crv P-256,
+  // x, y
+  const coseKey = cborMap([
+    [cborInt(1), cborInt(2)],
+    [cborInt(3), cborInt(ES256)],
+    [cborInt(-1), cborInt(1)],
+    [cborInt(-2), cborBytes(point.subarray(1, 33))],
+    [cborInt(-3), cborBytes(point.subarray(33, 65))],
+  ]);
+  return { pkcs8: new Uint8Array(pkcs8), spki: new Uint8Array(spki), coseKey };
+}
+
+function mlDsaKey(algorithm: number): NewKey {
+  const info = ML_DSA[algorithm];
+  const { keypair_generate } = wasm();
+  const pair = JSON.parse(keypair_generate(info.name)) as {
+    privateKey: string;
+    publicKey: string;
+  };
+  const spki = fromBase64Url(pair.publicKey);
+  // the public key ends the SubjectPublicKeyInfo
+  const publicKey = spki.subarray(spki.length - info.publicKeySize);
+  // COSE_Key, in CTAP2's canonical order: kty AKP, alg, pub
+  const coseKey = cborMap([
+    [cborInt(1), cborInt(7)],
+    [cborInt(3), cborInt(algorithm)],
+    [cborInt(-1), cborBytes(publicKey)],
+  ]);
+  return { pkcs8: fromBase64Url(pair.privateKey), spki, coseKey };
 }
 
 /** Signs in with `passkey`: signs the authenticator data and the hash of the
@@ -270,29 +336,36 @@ export async function assertPasskey(
   passkey: Passkey,
   clientDataHash: Uint8Array,
 ): Promise<Assertion> {
-  const key = await crypto.subtle.importKey(
-    "pkcs8",
-    fromBase64Url(passkey.key),
-    ECDSA_P256,
-    false,
-    ["sign"],
-  );
+  const pkcs8 = fromBase64Url(passkey.key);
   const authenticatorData = concat(
     await rpIdHash(passkey.rpId),
     [FLAGS],
     [0, 0, 0, 0],
   );
-  const signature = new Uint8Array(
-    await crypto.subtle.sign(
-      { name: "ECDSA", hash: "SHA-256" },
-      key,
-      concat(authenticatorData, clientDataHash),
-    ),
-  );
+  const signed = concat(authenticatorData, clientDataHash);
+  let signature: Uint8Array;
+  if (keyAlgorithm(pkcs8) === ES256) {
+    const key = await crypto.subtle.importKey(
+      "pkcs8",
+      pkcs8,
+      ECDSA_P256,
+      false,
+      ["sign"],
+    );
+    signature = derSignature(
+      new Uint8Array(
+        await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, key, signed),
+      ),
+    );
+  } else {
+    // ML-DSA's signature is used as it is
+    const { key_sign } = wasm();
+    signature = new Uint8Array(key_sign(pkcs8, signed));
+  }
   return {
     credentialId: passkey.credentialId,
     authenticatorData: toBase64Url(authenticatorData),
-    signature: toBase64Url(derSignature(signature)),
+    signature: toBase64Url(signature),
     userHandle: passkey.userHandle,
   };
 }

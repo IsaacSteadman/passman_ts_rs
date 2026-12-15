@@ -8,6 +8,7 @@ import type {
   PassTableData,
   PasswordCellData,
 } from "./PassTable";
+import { isKeyCellType, validKeyCell } from "./keyCells";
 import { decodePasskey, passkeyCell } from "./passkeys";
 import {
   SALT_LEN,
@@ -205,10 +206,19 @@ const parsePassword =
   (cell: unknown): PasswordCellData => {
     if (
       !isRecord(cell) ||
-      (cell.type !== "password" &&
-        cell.type !== "mfa-key" &&
-        cell.type !== "passkey") ||
+      typeof cell.type !== "string" ||
       typeof cell.value !== "string"
+    )
+      throw new ImportError(`${at} has a damaged password.`);
+    if (isKeyCellType(cell.type)) {
+      if (!validKeyCell(cell.type, cell.value))
+        throw new ImportError(`${at} has a damaged key.`);
+      return { type: cell.type, value: cell.value };
+    }
+    if (
+      cell.type !== "password" &&
+      cell.type !== "mfa-key" &&
+      cell.type !== "passkey"
     )
       throw new ImportError(`${at} has a damaged password.`);
     if (cell.type === "passkey") {

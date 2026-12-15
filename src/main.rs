@@ -1,4 +1,6 @@
 use crate::{
+    boot::BootRegistry,
+    push::PushService,
     rate_limit::RateLimiter,
     routes::{
         base::AppState, frontend::FrontendMode, get_pass_table, post_pass_table, put_pass_table,
@@ -21,7 +23,9 @@ use std::{
 };
 use tokio::sync::Semaphore;
 
+mod boot;
 mod config;
+mod push;
 mod rate_limit;
 mod routes;
 mod server_policy;
@@ -37,6 +41,8 @@ async fn app_state(
     tokio::task::JoinHandle<()>,
 )> {
     let rate_limiter = Arc::new(RateLimiter::new(config.rate_limit.clone()));
+    let push_contact = config.push_contact.clone();
+    let push_hosts = config.push_hosts.clone();
     let upload_kib = (config.max_buffered_upload_bytes / 1024).max(1) as usize;
     let (policies_and_config, join_handle) = PolicyStorage::new(base_dir, config).await?;
     // holds the vaults and password hashes, so only the service account may
@@ -49,6 +55,10 @@ async fn app_state(
         .await?;
     tokio::fs::set_permissions(&server_data_dir, std::fs::Permissions::from_mode(0o700)).await?;
     let shared_vaults = SharedVaults::load(&server_data_dir.join(".shared")).await?;
+    let boot = BootRegistry::load(&server_data_dir.join(".boot")).await?;
+    let push = Arc::new(
+        PushService::load(&server_data_dir.join(".push"), push_contact, push_hosts).await?,
+    );
     let state = web::Data::new(AppState {
         policies_and_config: policies_and_config.clone(),
         server_data_dir,
@@ -56,13 +66,21 @@ async fn app_state(
         shared_vaults,
         rate_limiter,
         upload_budget: Arc::new(Semaphore::new(upload_kib.min(Semaphore::MAX_PERMITS))),
+        boot,
+        push,
     });
     Ok((state, policies_and_config, join_handle))
 }
 
 #[actix_web::main]
 async fn main() -> anyhow::Result<()> {
-    let base_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR")?);
+    // config.json, policies.json and server_data/: PASSMAN_DATA_DIR in a
+    // deployment, else the checkout (as `cargo run` sets CARGO_MANIFEST_DIR)
+    let base_dir = PathBuf::from(
+        std::env::var("PASSMAN_DATA_DIR")
+            .or_else(|_| std::env::var("CARGO_MANIFEST_DIR"))
+            .map_err(|_| anyhow::anyhow!("set PASSMAN_DATA_DIR to the server's data directory"))?,
+    );
     let config_filename = base_dir.join("config.json");
     let config: crate::config::ServerConfig =
         match serde_json::from_slice(&match tokio::fs::read(&config_filename).await {
@@ -85,10 +103,25 @@ async fn main() -> anyhow::Result<()> {
         println!("Proxying frontend requests to {url}");
         FrontendMode::DevProxy(url)
     } else {
-        let dist = base_dir.join("dist");
+        let dist = std::env::var("PASSMAN_DIST_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| base_dir.join("dist"));
         println!("Serving static frontend from {dist:?}");
         FrontendMode::StaticFiles(dist)
     });
+    if !app_state.push.enabled() {
+        println!("Push notifications are off (set PushContact in config.json)");
+    }
+    let sweeper = {
+        let app_state = app_state.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+            loop {
+                interval.tick().await;
+                app_state.boot.sweep().await;
+            }
+        })
+    };
     println!("Listening on 127.0.0.1:{port}");
     HttpServer::new(move || {
         App::new()
@@ -105,11 +138,14 @@ async fn main() -> anyhow::Result<()> {
             .service(put_pass_table::route)
             .service(put_pass_table_new_pass::route)
             .configure(routes::shared_vaults::configure)
+            .configure(routes::boot::configure)
+            .configure(routes::push::configure)
             .default_service(web::to(routes::frontend::frontend_handler))
     })
     .bind(("127.0.0.1", port))?
     .run()
     .await?;
+    sweeper.abort();
     join_handle.abort();
     let _ = join_handle.await;
     // persist any change the save task had not picked up yet
@@ -146,6 +182,8 @@ mod tests {
             server_access_password: "testpass".to_string(),
             rate_limit: Default::default(),
             max_buffered_upload_bytes: 64 * 1024 * 1024,
+            push_contact: None,
+            push_hosts: crate::push::default_push_hosts(),
         }
     }
 
@@ -187,7 +225,9 @@ mod tests {
                     .service(routes::post_pass_table::route)
                     .service(routes::put_pass_table::route)
                     .service(routes::put_pass_table_new_pass::route)
-                    .configure(routes::shared_vaults::configure),
+                    .configure(routes::shared_vaults::configure)
+                    .configure(routes::boot::configure)
+                    .configure(routes::push::configure),
             )
             .await
         };
@@ -1550,5 +1590,476 @@ mod tests {
         let resp = test::call_service(&app, get(&right, "127.0.0.1")).await;
         let body: serde_json::Value = test::read_body_json(resp).await;
         assert_eq!(body["type"], "E_THROTTLED");
+    }
+
+    // ── Boot key release ─────────────────────────────────────────────────────
+
+    macro_rules! register_account {
+        ($app:expr, $username:expr, $password:expr) => {{
+            let auth_key = derive_client_auth_key($username, $password);
+            let req = with_credentials(test::TestRequest::post(), &auth_key)
+                .uri(&format!("/pass-table?username={}", $username))
+                .insert_header(("Content-Type", "application/octet-stream"))
+                .insert_header(("Content-Length", "64"))
+                .set_payload(vec![0xffu8; 64])
+                .to_request();
+            assert_eq!(test::call_service($app, req).await.status().as_u16(), 201);
+            auth_key
+        }};
+    }
+
+    struct BootMachine {
+        tpm: passman_crypto::boot::sim::SoftwareTpm,
+        dk: Vec<u8>,
+        vk: Vec<u8>,
+        disk_key: Vec<u8>,
+        key_id: [u8; 16],
+        policy: passman_crypto::boot::MachinePolicy,
+    }
+
+    fn boot_machine(id: &str) -> BootMachine {
+        use passman_crypto::boot::{HybridSigner, MachinePolicy, PcrSet, sim::SoftwareTpm};
+        use passman_crypto::keys::hex;
+        let tpm = SoftwareTpm::new(id.as_bytes());
+        let dk = HybridSigner::generate_secret().to_vec();
+        let vk = HybridSigner::generate_secret().to_vec();
+        let disk_key = vec![0x42; 64];
+        let key_id = passman_crypto::keys::symmetric_key_id(&disk_key);
+        let enforced = vec![0u8, 2, 4, 7, 11];
+        let policy = MachinePolicy {
+            machine_id: id.into(),
+            ak_public_key: sharing::b64_encode(&tpm.ak_public_der()),
+            dk_public_key: sharing::b64_encode(
+                &HybridSigner::from_secret(&dk).unwrap().public_key(),
+            ),
+            vk_public_key: sharing::b64_encode(
+                &HybridSigner::from_secret(&vk).unwrap().public_key(),
+            ),
+            pcr_sets: vec![PcrSet {
+                name: "install".into(),
+                values: enforced.iter().map(|i| (*i, hex(&tpm.pcrs[i]))).collect(),
+            }],
+            enforced_pcrs: enforced,
+            key_ids: vec![hex(&key_id)],
+        };
+        BootMachine {
+            tpm,
+            dk,
+            vk,
+            disk_key,
+            key_id,
+            policy,
+        }
+    }
+
+    #[actix_web::test]
+    async fn boot_release_end_to_end() {
+        use passman_crypto::boot::{client, make_response, sim};
+        let tmpdir = tempfile::tempdir().unwrap();
+        let state = make_test_app(tmpdir.path()).await;
+        let app = init_app!(state);
+        let alice = register_account!(&app, "alice", "pw-alice");
+        let bob = register_account!(&app, "bob", "pw-bob");
+        let m = boot_machine("rm4a-test");
+
+        // registering needs the account's credentials
+        let req = test::TestRequest::put()
+            .uri("/boot/v1/machines/rm4a-test?username=alice")
+            .set_json(&m.policy)
+            .to_request();
+        assert_eq!(test::call_service(&app, req).await.status().as_u16(), 400);
+        let req = with_credentials(test::TestRequest::put(), &alice)
+            .uri("/boot/v1/machines/rm4a-test?username=alice")
+            .set_json(&m.policy)
+            .to_request();
+        assert_eq!(test::call_service(&app, req).await.status().as_u16(), 204);
+        // the id is alice's now
+        let req = with_credentials(test::TestRequest::put(), &bob)
+            .uri("/boot/v1/machines/rm4a-test?username=bob")
+            .set_json(&m.policy)
+            .to_request();
+        assert_eq!(test::call_service(&app, req).await.status().as_u16(), 409);
+        // and only alice sees it
+        let req = with_credentials(test::TestRequest::get(), &bob)
+            .uri("/boot/v1/machines?username=bob")
+            .to_request();
+        let list: serde_json::Value = test::call_and_read_body_json(&app, req).await;
+        assert_eq!(list, serde_json::json!([]));
+
+        // an unknown machine gets no nonce
+        let req = test::TestRequest::post()
+            .uri("/boot/v1/challenge")
+            .set_json(serde_json::json!({ "machineId": "nope" }))
+            .to_request();
+        assert_eq!(test::call_service(&app, req).await.status().as_u16(), 404);
+
+        let challenge = || async {
+            let req = test::TestRequest::post()
+                .uri("/boot/v1/challenge")
+                .set_json(serde_json::json!({ "machineId": "rm4a-test" }))
+                .to_request();
+            let body: serde_json::Value = test::call_and_read_body_json(&app, req).await;
+            sharing::b64_decode_pub(body["nonce"].as_str().unwrap()).unwrap()
+        };
+        let nonce = challenge().await;
+        let (secret, request) = sim::request(
+            &m.tpm,
+            &m.dk,
+            "rm4a-test",
+            &nonce,
+            &[0, 1, 2, 4, 7, 11],
+            &[m.key_id],
+        )
+        .unwrap();
+        let req = test::TestRequest::post()
+            .uri("/boot/v1/request")
+            .set_json(&request)
+            .to_request();
+        assert_eq!(test::call_service(&app, req).await.status().as_u16(), 202);
+        // a nonce works once
+        let req = test::TestRequest::post()
+            .uri("/boot/v1/request")
+            .set_json(&request)
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status().as_u16(), 400);
+        let body: serde_json::Value = test::read_body_json(resp).await;
+        assert_eq!(body["type"], "E_REFUSED");
+
+        // alice sees the request, checked
+        let req = with_credentials(test::TestRequest::get(), &alice)
+            .uri("/boot/v1/requests?username=alice")
+            .to_request();
+        let list: serde_json::Value = test::call_and_read_body_json(&app, req).await;
+        assert_eq!(list.as_array().unwrap().len(), 1);
+        assert_eq!(list[0]["status"], "pending");
+        assert_eq!(list[0]["attestation"]["matchedSet"], "install");
+        assert_eq!(list[0]["request"]["nonce"], request.nonce);
+
+        // the machine waits
+        let result_uri = format!("/boot/v1/result/{}?wait=0", request.nonce);
+        let req = test::TestRequest::get().uri(&result_uri).to_request();
+        let body: serde_json::Value = test::call_and_read_body_json(&app, req).await;
+        assert_eq!(body["status"], "pending");
+
+        // an answer not signed with the machine's release key is refused
+        let other_vk = passman_crypto::boot::HybridSigner::generate_secret();
+        let forged = make_response(
+            &other_vk,
+            &request,
+            &[(m.key_id.to_vec(), m.disk_key.clone())],
+        )
+        .unwrap();
+        let approve_uri = format!("/boot/v1/requests/{}/approve?username=alice", request.nonce);
+        let req = with_credentials(test::TestRequest::post(), &alice)
+            .uri(&approve_uri)
+            .set_json(&forged)
+            .to_request();
+        assert_eq!(test::call_service(&app, req).await.status().as_u16(), 400);
+        // bob can't answer alice's request
+        let response =
+            make_response(&m.vk, &request, &[(m.key_id.to_vec(), m.disk_key.clone())]).unwrap();
+        let req = with_credentials(test::TestRequest::post(), &bob)
+            .uri(&format!(
+                "/boot/v1/requests/{}/approve?username=bob",
+                request.nonce
+            ))
+            .set_json(&response)
+            .to_request();
+        assert_eq!(test::call_service(&app, req).await.status().as_u16(), 404);
+        let req = with_credentials(test::TestRequest::post(), &alice)
+            .uri(&approve_uri)
+            .set_json(&response)
+            .to_request();
+        assert_eq!(test::call_service(&app, req).await.status().as_u16(), 204);
+        // only once
+        let req = with_credentials(test::TestRequest::post(), &alice)
+            .uri(&approve_uri)
+            .set_json(&response)
+            .to_request();
+        assert_eq!(test::call_service(&app, req).await.status().as_u16(), 409);
+
+        // the machine gets the answer and opens it
+        let req = test::TestRequest::get().uri(&result_uri).to_request();
+        let body: serde_json::Value = test::call_and_read_body_json(&app, req).await;
+        assert_eq!(body["status"], "approved");
+        let answer: passman_crypto::boot::ReleaseResponse =
+            serde_json::from_value(body["response"].clone()).unwrap();
+        let vk_public = sharing::b64_decode_pub(&m.policy.vk_public_key).unwrap();
+        let keys = client::open_response(&vk_public, &secret, &request, &answer).unwrap();
+        assert_eq!(keys, vec![(m.key_id.to_vec(), m.disk_key.clone())]);
+
+        // a tampered request is refused, and a denied one says so
+        let nonce = challenge().await;
+        let (_, mut tampered) = sim::request(
+            &m.tpm,
+            &m.dk,
+            "rm4a-test",
+            &nonce,
+            &[0, 1, 2, 4, 7, 11],
+            &[m.key_id],
+        )
+        .unwrap();
+        tampered.pcrs.values.insert(4, "00".repeat(32));
+        let req = test::TestRequest::post()
+            .uri("/boot/v1/request")
+            .set_json(&tampered)
+            .to_request();
+        assert_eq!(test::call_service(&app, req).await.status().as_u16(), 400);
+        let nonce = challenge().await;
+        let (_, request2) = sim::request(
+            &m.tpm,
+            &m.dk,
+            "rm4a-test",
+            &nonce,
+            &[0, 1, 2, 4, 7, 11],
+            &[m.key_id],
+        )
+        .unwrap();
+        let req = test::TestRequest::post()
+            .uri("/boot/v1/request")
+            .set_json(&request2)
+            .to_request();
+        assert_eq!(test::call_service(&app, req).await.status().as_u16(), 202);
+        let req = with_credentials(test::TestRequest::post(), &alice)
+            .uri(&format!(
+                "/boot/v1/requests/{}/deny?username=alice",
+                request2.nonce
+            ))
+            .set_json(serde_json::json!({ "reason": "not now" }))
+            .to_request();
+        assert_eq!(test::call_service(&app, req).await.status().as_u16(), 204);
+        let req = test::TestRequest::get()
+            .uri(&format!("/boot/v1/result/{}?wait=0", request2.nonce))
+            .to_request();
+        let body: serde_json::Value = test::call_and_read_body_json(&app, req).await;
+        assert_eq!(body["status"], "denied");
+        assert_eq!(body["reason"], "not now");
+
+        // everything is in the audit log
+        let req = with_credentials(test::TestRequest::get(), &alice)
+            .uri("/boot/v1/machines/rm4a-test/audit?username=alice")
+            .to_request();
+        let audit: serde_json::Value = test::call_and_read_body_json(&app, req).await;
+        let events: Vec<&str> = audit
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["event"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            events,
+            [
+                "registered",
+                "request",
+                "refused",
+                "approved",
+                "delivered",
+                "refused",
+                "request",
+                "denied"
+            ]
+        );
+        // and kept across restarts
+        let reloaded = crate::boot::BootRegistry::load(&tmpdir.path().join("server_data/.boot"))
+            .await
+            .unwrap();
+        assert_eq!(
+            reloaded
+                .audit_log("alice", "rm4a-test")
+                .await
+                .unwrap()
+                .len(),
+            8
+        );
+        assert_eq!(reloaded.machines("alice").await.len(), 1);
+    }
+
+    #[actix_web::test]
+    async fn boot_notification_deny_token_and_long_poll() {
+        use passman_crypto::boot::sim;
+        let tmpdir = tempfile::tempdir().unwrap();
+        let registry = std::sync::Arc::new(
+            crate::boot::BootRegistry::load(tmpdir.path())
+                .await
+                .unwrap(),
+        );
+        let m = boot_machine("rm4a-poll");
+        registry.register("alice", m.policy.clone()).await.unwrap();
+        let nonce = registry.challenge("rm4a-poll", None).await.unwrap();
+        let nonce_bytes = sharing::b64_decode_pub(&nonce).unwrap();
+        let (_, request) = sim::request(
+            &m.tpm,
+            &m.dk,
+            "rm4a-poll",
+            &nonce_bytes,
+            &[0, 2, 4, 7, 11],
+            &[m.key_id],
+        )
+        .unwrap();
+        let notification = registry
+            .request(request, Some("192.0.2.7".into()))
+            .await
+            .unwrap();
+        assert_eq!(notification.owner, "alice");
+        assert_eq!(notification.matched_set.as_deref(), Some("install"));
+
+        // a long poll ends as soon as the request is answered
+        let waiting = {
+            let registry = registry.clone();
+            let nonce = nonce.clone();
+            tokio::spawn(async move {
+                registry
+                    .result(&nonce, std::time::Duration::from_secs(30), None)
+                    .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(
+            registry
+                .deny_with_token(&sharing::b64_encode(&[0u8; 32]))
+                .await,
+            Err(crate::boot::BootError::NotFound)
+        );
+        let started = std::time::Instant::now();
+        registry
+            .deny_with_token(&notification.deny_token)
+            .await
+            .unwrap();
+        let outcome = waiting.await.unwrap().unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(matches!(outcome, crate::boot::Outcome::Denied { .. }));
+        // the token works once
+        assert_eq!(
+            registry.deny_with_token(&notification.deny_token).await,
+            Err(crate::boot::BootError::Closed)
+        );
+
+        // a newer request from the machine replaces one still waiting
+        let first = registry.challenge("rm4a-poll", None).await.unwrap();
+        let (_, r1) = sim::request(
+            &m.tpm,
+            &m.dk,
+            "rm4a-poll",
+            &sharing::b64_decode_pub(&first).unwrap(),
+            &[0, 2, 4, 7, 11],
+            &[m.key_id],
+        )
+        .unwrap();
+        registry.request(r1, None).await.unwrap();
+        let second = registry.challenge("rm4a-poll", None).await.unwrap();
+        let (_, r2) = sim::request(
+            &m.tpm,
+            &m.dk,
+            "rm4a-poll",
+            &sharing::b64_decode_pub(&second).unwrap(),
+            &[0, 2, 4, 7, 11],
+            &[m.key_id],
+        )
+        .unwrap();
+        registry.request(r2, None).await.unwrap();
+        let zero = std::time::Duration::ZERO;
+        assert_eq!(
+            registry.result(&first, zero, None).await,
+            Some(crate::boot::Outcome::Expired)
+        );
+        assert_eq!(
+            registry.result(&second, zero, None).await,
+            Some(crate::boot::Outcome::Pending)
+        );
+        // another account's machine id can't be taken, nor its requests seen
+        assert_eq!(
+            registry.register("mallory", m.policy.clone()).await,
+            Err(crate::boot::BootError::Taken)
+        );
+        assert!(registry.requests("mallory").await.is_empty());
+        assert_eq!(registry.requests("alice").await.len(), 3);
+    }
+
+    #[actix_web::test]
+    async fn push_subscriptions_are_checked_and_per_account() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let mut config = test_config();
+        config.push_contact = Some("mailto:admin@example.com".into());
+        let state = make_test_app_with(tmpdir.path(), "{}", config).await;
+        let app = init_app!(state);
+        let alice = register_account!(&app, "alice", "pw-alice");
+
+        let req = test::TestRequest::get().uri("/push/v1/vapid").to_request();
+        let vapid: serde_json::Value = test::call_and_read_body_json(&app, req).await;
+        assert_eq!(vapid["enabled"], true);
+        assert_eq!(
+            sharing::b64_decode_pub(vapid["publicKey"].as_str().unwrap())
+                .unwrap()
+                .len(),
+            65
+        );
+
+        let ua_secret = passman_crypto::push::vapid_generate();
+        let ua_public = passman_crypto::push::vapid_public(&ua_secret).unwrap();
+        let pq_secret = passman_crypto::push::generate_secret();
+        let pq_public = passman_crypto::push::public_key(&pq_secret).unwrap();
+        let subscription = |endpoint: &str| {
+            serde_json::json!({
+                "endpoint": endpoint,
+                "p256dh": sharing::b64_encode(&ua_public),
+                "auth": sharing::b64_encode(&[1u8; 16]),
+                "pqPublicKey": sharing::b64_encode(&pq_public),
+                "label": "Firefox on Linux",
+            })
+        };
+        // only the browsers' push services
+        for endpoint in [
+            "https://evil.example/push",
+            "http://fcm.googleapis.com/fcm/send/x",
+            "https://fcm.googleapis.com:8443/fcm/send/x",
+        ] {
+            let req = with_credentials(test::TestRequest::post(), &alice)
+                .uri("/push/v1/subscriptions?username=alice")
+                .set_json(subscription(endpoint))
+                .to_request();
+            assert_eq!(
+                test::call_service(&app, req).await.status().as_u16(),
+                400,
+                "{endpoint}"
+            );
+        }
+        let req = with_credentials(test::TestRequest::post(), &alice)
+            .uri("/push/v1/subscriptions?username=alice")
+            .set_json(subscription(
+                "https://updates.push.services.mozilla.com/wpush/v2/abc",
+            ))
+            .to_request();
+        let subscribed: serde_json::Value = test::call_and_read_body_json(&app, req).await;
+        let id = subscribed["id"].as_str().unwrap();
+        // the device gets the same notification key as the server
+        let key = passman_crypto::push::decapsulate(
+            &pq_secret,
+            &sharing::b64_decode_pub(subscribed["ciphertext"].as_str().unwrap()).unwrap(),
+            id,
+        )
+        .unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(tmpdir.path().join("server_data/.push/subscriptions.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved["alice"][0]["key"], sharing::b64_encode(&key));
+
+        let req = with_credentials(test::TestRequest::get(), &alice)
+            .uri("/push/v1/subscriptions?username=alice")
+            .to_request();
+        let list: serde_json::Value = test::call_and_read_body_json(&app, req).await;
+        assert_eq!(list[0]["host"], "updates.push.services.mozilla.com");
+        assert_eq!(list[0]["label"], "Firefox on Linux");
+        assert!(list[0].get("endpoint").is_none());
+
+        let req = with_credentials(test::TestRequest::delete(), &alice)
+            .uri(&format!("/push/v1/subscriptions/{id}?username=alice"))
+            .to_request();
+        assert_eq!(test::call_service(&app, req).await.status().as_u16(), 204);
+        let req = with_credentials(test::TestRequest::delete(), &alice)
+            .uri(&format!("/push/v1/subscriptions/{id}?username=alice"))
+            .to_request();
+        assert_eq!(test::call_service(&app, req).await.status().as_u16(), 404);
     }
 }

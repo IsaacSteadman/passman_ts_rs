@@ -309,6 +309,11 @@ fn b64_decode(value: &str, what: &str) -> Result<Vec<u8>> {
         .map_err(|_| anyhow::anyhow!("{what} is not base64"))
 }
 
+/// Decodes URL-safe base64 without padding.
+pub fn b64_decode_pub(value: &str) -> Result<Vec<u8>> {
+    b64_decode(value, "the value")
+}
+
 pub fn b64_encode(bytes: &[u8]) -> String {
     B64.encode(bytes)
 }

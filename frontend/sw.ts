@@ -1,10 +1,12 @@
-// Service worker: keeps a copy of the app so it starts offline. The vault is
-// never handled here; API requests go straight to the network, and the vault
-// cached for offline use is kept (encrypted) in IndexedDB by the page.
+// Service worker: keeps a copy of the app so it starts offline, and shows
+// push notifications (boot key release requests). The vault is never handled
+// here; API requests go straight to the network, and the vault cached for
+// offline use is kept (encrypted) in IndexedDB by the page.
 //
 // Type-checked with tsconfig.sw.json (it needs the WebWorker types).
 
 import { manifest, version } from "@parcel/service-worker";
+import { openPushMessage } from "./pushKeys";
 
 declare const self: ServiceWorkerGlobalScope;
 
@@ -75,4 +77,122 @@ self.addEventListener("fetch", (event) => {
     event.respondWith(
       (async () => (await caches.match(request)) ?? fetch(request))(),
     );
+});
+
+// ── Push notifications ───────────────────────────────────────────────────────
+
+type BootNotification = {
+  type: "boot-request";
+  owner: string;
+  machineId: string;
+  nonce: string;
+  time: number;
+  ip: string | null;
+  matchedSet: string | null;
+  denyToken: string;
+};
+
+function isBootNotification(value: unknown): value is BootNotification {
+  if (value == null || typeof value !== "object") return false;
+  const v = value as Record<string, unknown>;
+  return (
+    v.type === "boot-request" &&
+    typeof v.machineId === "string" &&
+    typeof v.nonce === "string" &&
+    typeof v.denyToken === "string"
+  );
+}
+
+/** A notification action button (not in every browser's typings). */
+type Action = { action: string; title: string };
+
+self.addEventListener("push", (event) => {
+  event.waitUntil(
+    (async () => {
+      let message: unknown = null;
+      try {
+        message = event.data?.json();
+      } catch {
+        // not ours
+      }
+      const opened = await openPushMessage(message);
+      const notification = opened?.notification;
+      if (isBootNotification(notification)) {
+        const pcrs = notification.matchedSet
+          ? `PCRs match "${notification.matchedSet}"`
+          : "PCRs match NO approved set";
+        const actions: Action[] = [
+          { action: "review", title: "Review" },
+          { action: "deny", title: "Deny" },
+        ];
+        await self.registration.showNotification(
+          `Boot request: ${notification.machineId}`,
+          {
+            body: `${pcrs}. From ${notification.ip ?? "an unknown address"} at ${new Date(notification.time).toLocaleTimeString()}. Account ${opened!.username}.`,
+            tag: `boot-${notification.nonce}`,
+            requireInteraction: true,
+            data: notification,
+            ...{ actions },
+          },
+        );
+        return;
+      }
+      // a push has to show something; this one couldn't be opened (e.g.
+      // the subscription was removed on this device)
+      await self.registration.showNotification(
+        opened ? "Passman" : "Passman notification",
+        {
+          body: opened
+            ? `Notifications work for ${opened.username}.`
+            : "Open Passman to see what's new.",
+          tag: "passman",
+        },
+      );
+    })(),
+  );
+});
+
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  const data: unknown = event.notification.data;
+  if (event.action === "deny" && isBootNotification(data)) {
+    event.waitUntil(
+      (async () => {
+        const response = await fetch("/boot/v1/deny-token", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ token: data.denyToken }),
+        }).catch(() => null);
+        await self.registration.showNotification(
+          response?.ok
+            ? `Boot of ${data.machineId} denied`
+            : `Couldn't deny the boot of ${data.machineId}`,
+          {
+            body: response?.ok
+              ? "The machine won't get its disk keys for this boot."
+              : "It may have been answered already. Open Passman to check.",
+            tag: `boot-${data.nonce}`,
+          },
+        );
+      })(),
+    );
+    return;
+  }
+  event.waitUntil(
+    (async () => {
+      const windows = await self.clients.matchAll({
+        type: "window",
+        includeUncontrolled: true,
+      });
+      const open = windows.find(
+        (client) => new URL(client.url).origin === self.location.origin,
+      );
+      if (open) {
+        await open.focus();
+        open.postMessage({ type: "boot-request" });
+      } else {
+        await self.clients.openWindow("/#boot");
+      }
+    })(),
+  );
 });

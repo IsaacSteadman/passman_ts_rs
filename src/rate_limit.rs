@@ -110,8 +110,13 @@ impl ClientKey {
 /// The client's address: the peer's, or, when the peer is the local reverse
 /// proxy, the one it reports in `X-Real-IP`. `None` when unknown (tests).
 pub fn client_key(req: &ServiceRequest) -> Option<ClientKey> {
+    client_ip(req.request()).map(ClientKey::from_ip)
+}
+
+/// The client's address (see `client_key`).
+pub fn client_ip(req: &actix_web::HttpRequest) -> Option<IpAddr> {
     let peer = req.peer_addr()?.ip();
-    let ip = if peer.is_loopback() {
+    Some(if peer.is_loopback() {
         req.headers()
             .get("X-Real-IP")
             .and_then(|v| v.to_str().ok())
@@ -119,8 +124,7 @@ pub fn client_key(req: &ServiceRequest) -> Option<ClientKey> {
             .unwrap_or(peer)
     } else {
         peer
-    };
-    Some(ClientKey::from_ip(ip))
+    })
 }
 
 /// Set on a response that refused the server or policy password.

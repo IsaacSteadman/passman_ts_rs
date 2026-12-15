@@ -49,9 +49,9 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
 }
 
 #[derive(Debug, Deserialize)]
-struct UserParams {
-    username: String,
-    server_ns: Option<String>,
+pub(crate) struct UserParams {
+    pub username: String,
+    pub server_ns: Option<String>,
 }
 
 /// The most a version's signature, body and framing add to its encrypted
@@ -144,7 +144,7 @@ fn check_time(millis: u64) -> Result<(), HttpResponse> {
 }
 
 /// Checks the server access credentials and the user's password.
-async fn authenticate(
+pub(crate) async fn authenticate(
     app_state: &AppState,
     req: &HttpRequest,
     params: &UserParams,

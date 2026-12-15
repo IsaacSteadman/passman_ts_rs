@@ -751,6 +751,7 @@ async function saveNewPasskey(request: PasskeyRequest): Promise<void> {
       rpId: request.rpId,
       user,
       clientDataHash: fromBase64Url(request.clientDataHash),
+      algorithms: request.algorithms,
     });
   } catch (e) {
     setStatus(

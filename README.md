@@ -16,11 +16,14 @@ writes the result to `.patched-crates/` (gitignored), where
 
 ## Running the server
 
-The server reads `config.json` and `policies.json` from `CARGO_MANIFEST_DIR`
-and keeps its data in `server_data/` there. It listens on `127.0.0.1`, on the
-port in the `PORT` environment variable (which the deployment sets), else
-`Port` in `config.json` (8080 by default), behind a reverse proxy that
-terminates TLS and passes the client's address in `X-Real-IP`.
+The server reads `config.json` and `policies.json` from its data directory
+(`PASSMAN_DATA_DIR`, else `CARGO_MANIFEST_DIR`) and keeps its data in
+`server_data/` there; it serves the web app from `PASSMAN_DIST_DIR` (else
+`dist/` next to `Cargo.toml`). It listens on `127.0.0.1`, on the port in the
+`PORT` environment variable (which the deployment sets), else `Port` in
+`config.json` (8080 by default), behind a reverse proxy that terminates TLS
+and passes the client's address in `X-Real-IP`. See [deploy/](deploy/) for
+running it with systemd and nginx.
 
 `config.json`:
 
@@ -30,6 +33,8 @@ terminates TLS and passes the client's address in `X-Real-IP`.
 | `Port`                   | `8080`   | when `PORT` isn't set                                                   |
 | `MaxBufferedUploadBytes` | 256 MiB  | shared vault uploads held in memory at once (more are refused with 503) |
 | `RateLimit`              | below    | request rates, bans and throttling                                      |
+| `PushContact`            | none     | `mailto:` or `https://` contact for push services; push is off without  |
+| `PushHosts`              | below    | push services notifications may be sent to                              |
 
 **Rate limiting.** Each client IP (an IPv6 /64 counts as one) may make
 `RequestsPerSecond` requests (20) with bursts of `RequestBurst` (200). Failed
@@ -65,6 +70,57 @@ per guess anyway, and it would let anyone with the server password load the
 server). The vault is encrypted with XChaCha20-Poly1305 and carries a revision
 number, so a device that has seen a version refuses an older one from the
 server.
+
+## Keys in the vault
+
+Besides passwords, MFA keys and passkeys, a password cell can hold:
+
+- **A symmetric key** (a disk encryption key, say): 128, 256 or 512 random
+  bits made in the browser, or up to 128 bytes imported (hex or base64),
+  shown with its key id
+  (the first 16 bytes of HMAC-SHA3-256(key, "rm4a key-id v1"), which names
+  it without revealing it). It can be shown, copied, or saved as a raw or
+  base64 file.
+- **A key pair**: RSA (2048, 3072, 4096), ECDSA P-256 or P-384, Ed25519,
+  ML-DSA (44, 65, 87) or SLH-DSA (SHA2-128s, SHA2-256s), made in the
+  browser or imported (unencrypted PEM, PKCS#1, SEC1 or PKCS#8, or PKCS#8
+  DER), optionally with a certificate (imported, or self-signed in the
+  app). Secure Boot keys are what it's for: the cell exports the public key,
+  the certificate (PEM or DER) and, after a warning, the private key, and
+  signs files, raw or (RSA and ECDSA keys with a certificate) as a detached
+  CMS signature without signed attributes, which efitools'
+  `sign-efi-sig-list -i` takes to finish a signed UEFI variable update.
+
+Like every secret in the vault they're encrypted, synced, shared, merged,
+kept in the history and exported. Columns of them aren't taken for a
+login's password.
+
+## Boot key release
+
+Machines whose disks are encrypted with a key kept in the vault (RM4A) ask
+for it on every boot, and the owner approves or denies each request, seeing
+what the machine's TPM says it booted. See
+[docs/boot-release.md](docs/boot-release.md): the protocol, the end-to-end
+encrypted push notifications, and a simulated machine to try it with.
+
+## Post-quantum cryptography
+
+- **Shared vaults**: identities sign with Ed25519 + ML-DSA-65 and receive
+  vault keys with X-Wing (X25519 + ML-KEM-768).
+- **Boot key release**: Ed25519 + ML-DSA-65 device and release keys, and
+  ML-KEM-768 + X25519 for the disk key.
+- **Notifications**: an X-Wing-derived key inside Web Push's encryption.
+- **Passkeys**: ML-DSA-44, 65 or 87 when a site asks for it first.
+- **Key cells**: ML-DSA and SLH-DSA key pairs.
+- **TLS**: the deployment's nginx offers X25519MLKEM768 first, and the server
+  prefers it when sending notifications.
+- **The vault itself** is symmetric (Argon2id, HKDF, XChaCha20-Poly1305 with
+  256-bit keys), which a quantum computer doesn't break.
+
+Known gaps: the TLS certificate is ECC, the machines' Secure Boot keys are
+RSA, and a TPM's attestation key is ECC or RSA (the device key's ML-DSA
+signature covers the same request); Web Push's own layer (RFC 8291, VAPID)
+and ES256 passkeys for sites that don't take ML-DSA are classical.
 
 ## Browser extensions
 
@@ -176,8 +232,9 @@ copied, only removed (by making the cell a password again; the history keeps
 it).
 
 Passman is the authenticator (`frontend/passkeys.ts`): it makes P-256 (ES256)
-keys, which every site that takes passkeys accepts, with "none" attestation
-and no AAGUID. Passkeys are flagged as synced (backed up) and keep no
+keys, which every site that takes passkeys accepts, or ML-DSA keys (COSE
+-48 to -50) for a site that lists one of those first, with "none"
+attestation and no AAGUID. Passkeys are flagged as synced (backed up) and keep no
 signature counter, so signing in never changes the vault: it works offline
 and from read-only shared vaults. Everything about who asks and what's signed
 (the client data and its origin) is the platform's job, so the same code

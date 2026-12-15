@@ -4,16 +4,24 @@ import {
   verifyAuthenticationResponse,
   verifyRegistrationResponse,
 } from "@simplewebauthn/server";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import {
+  ML_DSA_44,
+  ML_DSA_65,
   algorithmSupported,
   assertPasskey,
   createPasskey,
   decodePasskey,
   encodePasskey,
+  fromBase64Url,
+  keyAlgorithm,
+  passkeyAlgorithm,
   rpIdAllowedFor,
   toBase64Url,
   type Passkey,
 } from "../frontend/passkeys";
+import { setWasm } from "../frontend/wasm";
 import {
   loginTables,
   loginsIn,
@@ -44,13 +52,29 @@ function clientData(type: string, challenge: Uint8Array) {
 
 const challenge = () => crypto.getRandomValues(new Uint8Array(32));
 
-async function register(user = "alice", userId = "dXNlci0x") {
+// ML-DSA passkeys are made and used with the app's WebAssembly, loaded here
+// as the web app does.
+async function loadWasm() {
+  const pkg = join(__dirname, "..", "passman_crypto", "pkg");
+  const wasm: typeof import("passman_crypto") & {
+    initSync(options: { module: BufferSource }): unknown;
+  } = await import(join(pkg, "passman_crypto.js"));
+  wasm.initSync({ module: readFileSync(join(pkg, "passman_crypto_bg.wasm")) });
+  setWasm(wasm);
+}
+
+async function register(
+  user = "alice",
+  userId = "dXNlci0x",
+  algorithms?: number[],
+) {
   const c = challenge();
   const data = clientData("webauthn.create", c);
   const { passkey, registration } = await createPasskey({
     rpId: "example.com",
     user: { id: userId, name: user, displayName: user.toUpperCase() },
     clientDataHash: data.hash,
+    algorithms,
   });
   const verification = await verifyRegistrationResponse({
     response: {
@@ -70,6 +94,7 @@ async function register(user = "alice", userId = "dXNlci0x") {
     expectedOrigin: ORIGIN,
     expectedRPID: "example.com",
     requireUserVerification: true,
+    ...(algorithms ? { supportedAlgorithmIDs: algorithms } : {}),
   });
   return { passkey, registration, verification };
 }
@@ -90,6 +115,57 @@ test.describe("passkeys", () => {
       userDisplayName: "ALICE",
       userHandle: "dXNlci0x",
     });
+  });
+
+  async function signIn(
+    passkey: Passkey,
+    verification: Awaited<ReturnType<typeof register>>["verification"],
+  ) {
+    const c = challenge();
+    const data = clientData("webauthn.get", c);
+    const assertion = await assertPasskey(passkey, data.hash);
+    expect(assertion.userHandle).toBe("dXNlci0x");
+    return verifyAuthenticationResponse({
+      response: {
+        id: assertion.credentialId,
+        rawId: assertion.credentialId,
+        type: "public-key",
+        clientExtensionResults: {},
+        response: {
+          clientDataJSON: data.json,
+          authenticatorData: assertion.authenticatorData,
+          signature: assertion.signature,
+          userHandle: assertion.userHandle,
+        },
+      },
+      expectedChallenge: toBase64Url(c),
+      expectedOrigin: ORIGIN,
+      expectedRPID: "example.com",
+      credential: {
+        id: verification.registrationInfo!.credential.id,
+        publicKey: verification.registrationInfo!.credential.publicKey,
+        counter: 0,
+      },
+      requireUserVerification: true,
+    });
+  }
+
+  test("makes an ML-DSA passkey for a site that prefers one", async () => {
+    await loadWasm();
+    const { passkey, registration, verification } = await register(
+      "alice",
+      "dXNlci0x",
+      [ML_DSA_65, -7],
+    );
+    expect(verification.verified).toBe(true);
+    expect(registration.publicKeyAlgorithm).toBe(ML_DSA_65);
+    expect(keyAlgorithm(fromBase64Url(passkey.key))).toBe(ML_DSA_65);
+    const stored = decodePasskey(encodePasskey(passkey))!;
+    expect((await signIn(stored, verification)).verified).toBe(true);
+    // a site that lists ES256 first gets ES256
+    expect(passkeyAlgorithm([-7, ML_DSA_65])).toBe(-7);
+    expect(passkeyAlgorithm([ML_DSA_44])).toBe(ML_DSA_44);
+    expect(passkeyAlgorithm([])).toBe(-7);
   });
 
   test("signs in, also after the vault was saved and read back", async () => {
@@ -190,9 +266,10 @@ test.describe("passkeys", () => {
     );
   });
 
-  test("only ES256 (or the defaults) is accepted", () => {
+  test("only ES256, ML-DSA (or the defaults) are accepted", () => {
     expect(algorithmSupported([])).toBe(true);
     expect(algorithmSupported([-8, -7, -257])).toBe(true);
+    expect(algorithmSupported([-49])).toBe(true);
     expect(algorithmSupported([-257])).toBe(false);
   });
 });

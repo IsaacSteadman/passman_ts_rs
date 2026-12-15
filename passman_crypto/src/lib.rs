@@ -1,3 +1,6 @@
+pub mod boot;
+pub mod keys;
+pub mod push;
 pub mod sharing;
 
 use chacha20poly1305::{
@@ -398,4 +401,173 @@ pub fn version_verify(
 pub fn content_hash(data: &[u8]) -> String {
     use sha2::Digest;
     sharing::b64_encode(&sha2::Sha256::digest(data))
+}
+
+// ── Keys kept in the vault (see `keys`) ─────────────────────────────────────
+
+/// The id of a symmetric key (16 bytes; see `keys::symmetric_key_id`).
+#[wasm_bindgen]
+pub fn symmetric_key_id(key: &[u8]) -> Vec<u8> {
+    keys::symmetric_key_id(key).to_vec()
+}
+
+fn to_json<T: serde::Serialize>(value: &T) -> Result<String, JsError> {
+    serde_json::to_string(value).map_err(|e| js_err(e.into()))
+}
+
+/// A new key pair of `algorithm` (e.g. "rsa-2048", "ml-dsa-65"), as JSON
+/// (`keys::KeyPairInfo`).
+#[wasm_bindgen]
+pub fn keypair_generate(algorithm: &str) -> Result<String, JsError> {
+    to_json(&keys::generate_key_pair(algorithm).map_err(js_err)?)
+}
+
+/// Reads a private key (PEM or PKCS#8 DER), as JSON (`keys::KeyPairInfo`).
+#[wasm_bindgen]
+pub fn keypair_import(data: &[u8]) -> Result<String, JsError> {
+    to_json(&keys::import_private_key(data).map_err(js_err)?)
+}
+
+/// Reads an X.509 certificate (PEM or DER), as JSON (`keys::CertificateInfo`).
+#[wasm_bindgen]
+pub fn certificate_parse(data: &[u8]) -> Result<String, JsError> {
+    to_json(&keys::certificate_info(data).map_err(js_err)?)
+}
+
+/// A self-signed CA certificate (DER) for the private key `pkcs8`, valid
+/// from `now_ms` (`Date.now()`) for `days`.
+#[wasm_bindgen]
+pub fn certificate_self_signed(
+    pkcs8: &[u8],
+    common_name: &str,
+    days: u32,
+    now_ms: f64,
+) -> Result<Vec<u8>, JsError> {
+    if !(now_ms.is_finite() && now_ms >= 0.0) {
+        return Err(JsError::new("bad time"));
+    }
+    let now = std::time::Duration::from_millis(now_ms as u64);
+    keys::self_signed_certificate(pkcs8, common_name, days, now).map_err(js_err)
+}
+
+/// Signs `data` with the private key `pkcs8` (see `keys::sign`).
+#[wasm_bindgen]
+pub fn key_sign(pkcs8: &[u8], data: &[u8]) -> Result<Vec<u8>, JsError> {
+    keys::sign(pkcs8, data).map_err(js_err)
+}
+
+/// A detached CMS signature of `data` (see `keys::sign_cms`).
+#[wasm_bindgen]
+pub fn key_sign_cms(pkcs8: &[u8], certificate: &[u8], data: &[u8]) -> Result<Vec<u8>, JsError> {
+    keys::sign_cms(pkcs8, certificate, data).map_err(js_err)
+}
+
+/// Whether `signature` is the public key `spki`'s signature of `data`.
+#[wasm_bindgen]
+pub fn key_verify(spki: &[u8], data: &[u8], signature: &[u8]) -> bool {
+    keys::verify(spki, data, signature).is_ok()
+}
+
+// ── Boot key release (see `boot`) ───────────────────────────────────────────
+
+/// A new secret for a hybrid signing key (the vault's release key, VK).
+#[wasm_bindgen]
+pub fn boot_signing_secret() -> Vec<u8> {
+    boot::HybridSigner::generate_secret().to_vec()
+}
+
+#[wasm_bindgen]
+pub fn boot_signing_public(secret: &[u8]) -> Result<Vec<u8>, JsError> {
+    Ok(boot::HybridSigner::from_secret(secret)
+        .map_err(js_err)?
+        .public_key())
+}
+
+/// A hybrid public key's fingerprint (hex), checking its form.
+#[wasm_bindgen]
+pub fn boot_fingerprint(public: &[u8]) -> Result<String, JsError> {
+    boot::check_hybrid_public(public).map_err(js_err)?;
+    Ok(boot::fingerprint(public))
+}
+
+/// An attestation key (PEM or base64url DER) as DER.
+#[wasm_bindgen]
+pub fn boot_normalize_ak(text: &str) -> Result<Vec<u8>, JsError> {
+    boot::normalize_attestation_key(text).map_err(js_err)
+}
+
+/// Checks a machine's policy (JSON of `boot::MachinePolicy`).
+#[wasm_bindgen]
+pub fn boot_check_policy(policy_json: &str) -> Result<(), JsError> {
+    let policy: boot::MachinePolicy =
+        serde_json::from_str(policy_json).map_err(|e| js_err(e.into()))?;
+    policy.check().map_err(js_err)
+}
+
+/// Checks a release request against a machine's policy, returning what it
+/// attests (JSON of `boot::Attestation`).
+#[wasm_bindgen]
+pub fn boot_check_request(policy_json: &str, request_json: &str) -> Result<String, JsError> {
+    let policy: boot::MachinePolicy =
+        serde_json::from_str(policy_json).map_err(|e| js_err(e.into()))?;
+    let request: boot::ReleaseRequest =
+        serde_json::from_str(request_json).map_err(|e| js_err(e.into()))?;
+    to_json(&boot::check_request(&policy, &request).map_err(js_err)?)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct KeyToRelease {
+    key_id: String,
+    /// Base64url.
+    key: String,
+}
+
+/// Answers a release request (JSON) with the disk keys (JSON array of
+/// `{keyId, key}`), signed with VK; returns `boot::ReleaseResponse` as JSON.
+#[wasm_bindgen]
+pub fn boot_make_response(
+    vk_secret: &[u8],
+    request_json: &str,
+    keys_json: &str,
+) -> Result<String, JsError> {
+    let request: boot::ReleaseRequest =
+        serde_json::from_str(request_json).map_err(|e| js_err(e.into()))?;
+    let wanted: Vec<KeyToRelease> =
+        serde_json::from_str(keys_json).map_err(|e| js_err(e.into()))?;
+    let mut keys = Vec::new();
+    for key in wanted {
+        let id = (0..key.key_id.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(key.key_id.get(i..i + 2).unwrap_or("zz"), 16))
+            .collect::<Result<Vec<u8>, _>>()
+            .map_err(|_| JsError::new("bad key id"))?;
+        let bytes = sharing::b64_decode_pub(&key.key).map_err(js_err)?;
+        keys.push((id, bytes));
+    }
+    to_json(&boot::make_response(vk_secret, &request, &keys).map_err(js_err)?)
+}
+
+// ── Push notifications (see `push`) ─────────────────────────────────────────
+
+#[wasm_bindgen]
+pub fn push_secret_generate() -> Vec<u8> {
+    push::generate_secret().to_vec()
+}
+
+#[wasm_bindgen]
+pub fn push_public_key(secret: &[u8]) -> Result<Vec<u8>, JsError> {
+    push::public_key(secret).map_err(js_err)
+}
+
+/// The notification key from the server's ciphertext.
+#[wasm_bindgen]
+pub fn push_decapsulate(
+    secret: &[u8],
+    ciphertext: &[u8],
+    subscription_id: &str,
+) -> Result<Vec<u8>, JsError> {
+    push::decapsulate(secret, ciphertext, subscription_id)
+        .map(|k| k.to_vec())
+        .map_err(js_err)
 }

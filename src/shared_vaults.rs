@@ -178,7 +178,7 @@ pub struct SharedVaults {
     pub identity_lock: tokio::sync::Mutex<()>,
 }
 
-async fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+pub async fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)

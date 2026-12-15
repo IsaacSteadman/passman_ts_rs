@@ -9,22 +9,42 @@ edition = "2024"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+aes-gcm = "0.11"
 anyhow = "1.0.100"
 argon2 = "0.5.3"
 base64 = "0.23.1"
 chacha20poly1305 = "0.10"
-ed25519-dalek = "3.0.0"
+const-oid = { version = "0.10", features = ["db"] }
+der = { version = "0.8", features = ["alloc", "pem", "oid", "derive"] }
+ed25519-dalek = { version = "3", features = ["pkcs8", "pem"] }
 hkdf = "0.13.0"
+hmac = "0.13"
 hybrid-array = "0.4"
-ml-dsa = "0.1.1"
+ml-dsa = { version = "0.1", features = ["getrandom"] }
+ml-kem = { version = "0.3", features = ["getrandom", "hazmat"] }
+p256 = { version = "0.14", features = ["ecdsa", "ecdh", "pkcs8", "pem"] }
+p384 = { version = "0.14", features = ["ecdsa", "pkcs8", "pem"] }
+pkcs8 = { version = "0.11", features = ["pem", "alloc"] }
+rsa = { version = "0.10", features = ["pkcs1v15"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.1"
+sha3 = "0.12"
+signature = "3"
+slh-dsa = "0.2"
+spki = { version = "0.8", features = ["alloc", "pem"] }
 wasm-bindgen = "0.2"
 x-wing = { version = "0.1.1", features = ["hazmat"] }
+x25519-dalek = "3"
+x509-cert = { version = "0.3", features = ["builder", "pem"] }
 
 # getrandom 0.2 with "js" routes entropy through window.crypto.getRandomValues()
 # for the wasm32 target (pulled in transitively by argon2 via rand_core 0.6).
+# random numbers for the key generation in `keys` (rand_core 0.10)
+getrandom_04 = { package = "getrandom", version = "0.4", features = ["sys_rng"] }
+rand_core = "0.10"
+pkcs1 = "0.8"
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.2", features = ["js"] }
 # the same for getrandom 0.4 (used by the sharing crates via rand_core 0.10)

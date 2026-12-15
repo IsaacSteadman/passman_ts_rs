@@ -36,6 +36,7 @@ import {
   type LinkCellData,
   type PasswordCellData,
   type SharingData,
+  type BootData,
   getDefaultCellValue,
   setCellValue,
   spliceCellValue,
@@ -56,6 +57,10 @@ export interface ContentAreaHandle {
    *  requests (shared vaults). */
   getSession(): Session | null;
   getSharing(): SharingData | null;
+  getBoot(): BootData | null;
+  /** Replaces the boot release machines in the vault and saves it; true
+   *  once the server has the change. */
+  setBoot(boot: BootData): Promise<boolean>;
   /** Replaces the sharing identity and contacts in the vault and saves it;
    *  true once the server has the change. */
   setSharing(sharing: SharingData): Promise<boolean>;
@@ -1511,6 +1516,17 @@ export function initContentArea(
       currentData.sharing = structuredClone(sharing);
       await saveVault();
       return valuesEqual(baseData?.sharing, sharing);
+    },
+
+    getBoot(): BootData | null {
+      return currentData?.boot ?? null;
+    },
+
+    async setBoot(boot: BootData): Promise<boolean> {
+      if (currentData == null) return false;
+      currentData.boot = structuredClone(boot);
+      await saveVault();
+      return valuesEqual(baseData?.boot, boot);
     },
 
     isRemembered(): boolean {

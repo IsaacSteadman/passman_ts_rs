@@ -8,6 +8,8 @@
 // deleted on one side and changed on the other; it resolves to `remote`.
 
 import type {
+  BootData,
+  BootMachine,
   CellValue,
   HistoryEntry,
   LinkCellData,
@@ -358,6 +360,33 @@ function mergeSharing(
   return merged;
 }
 
+/** Merges the boot release machines one by one. */
+function mergeBoot(
+  base: BootData | undefined,
+  local: BootData | undefined,
+  remote: BootData | undefined,
+  conflicts: string[],
+): BootData | undefined {
+  const byId = (data: BootData | undefined) =>
+    new Map((data?.machines ?? []).map((m) => [m.policy.machineId, m]));
+  const b = byId(base);
+  const l = byId(local);
+  const r = byId(remote);
+  const ids = [
+    ...new Set([...(remote?.machines ?? []), ...(local?.machines ?? [])].map(
+      (m) => m.policy.machineId,
+    )),
+  ];
+  const machines: BootMachine[] = [];
+  for (const id of ids) {
+    const machine = merge3(b.get(id), l.get(id), r.get(id));
+    if (machine.conflict)
+      conflicts.push(`Boot release machine ${id} was changed in both sessions`);
+    if (machine.value != null) machines.push(structuredClone(machine.value));
+  }
+  return local != null || remote != null ? { machines } : undefined;
+}
+
 /** Whether two JSON values are equal, whatever the order of object keys. */
 export function valuesEqual(a: unknown, b: unknown): boolean {
   return same(a, b);
@@ -406,6 +435,8 @@ export function mergeVaults(
     conflicts,
   );
   if (sharing != null) merged.sharing = sharing;
+  const boot = mergeBoot(base.boot, local.boot, remote.boot, conflicts);
+  if (boot != null) merged.boot = boot;
   // the newer server version's; a save counts on from it
   if (remote.revision != null) merged.revision = remote.revision;
 

@@ -8,6 +8,8 @@ import init, {
   xchacha20_key_size,
   xchacha20_nonce_size,
 } from "passman_crypto";
+import * as passmanCrypto from "passman_crypto";
+import { setWasm } from "./wasm";
 
 // These are set by initWasm() before any function is called.
 export let SALT_LEN: number;
@@ -22,6 +24,7 @@ export let XCHACHA20_NONCE_SIZE: number;
  */
 export async function initWasm(): Promise<void> {
   await init();
+  setWasm(passmanCrypto);
   SALT_LEN = hash_size();
   XCHACHA20_KEY_SIZE = xchacha20_key_size();
   XCHACHA20_NONCE_SIZE = xchacha20_nonce_size();

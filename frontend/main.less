@@ -1540,3 +1540,100 @@ a {
     }
   }
 }
+
+// Keys in password cells (keyCells.ts) and their dialogs
+.pm-wide-modal {
+  width: 34rem;
+  max-height: 90vh;
+  overflow-y: auto;
+  textarea {
+    width: 100%;
+    box-sizing: border-box;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.85em;
+  }
+}
+.pm-btn.pm-btn-danger {
+  color: var(--pm-danger);
+}
+.pm-key-cell {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.9em;
+}
+.pm-key-secret {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  word-break: break-all;
+}
+.pm-key-editor {
+  margin-top: 0.3em;
+}
+.pm-badge {
+  display: inline-block;
+  padding: 0 0.4em;
+  border-radius: 4px;
+  font-size: 0.75em;
+  border: 1px solid var(--pm-accent-soft-border);
+  background: var(--pm-accent-soft);
+  color: var(--pm-accent-strong);
+}
+
+// Boot key release (bootRelease.ts)
+#boot-release {
+  margin-bottom: 1.5rem;
+}
+.pm-boot-request,
+.pm-boot-machine {
+  margin: 0.5rem 0;
+  padding: 0.6em 0.85em;
+  border: 1px solid var(--pm-border-muted);
+  border-radius: 8px;
+  background: var(--pm-surface);
+  h4 {
+    margin: 0 0 0.3em;
+    font-size: 0.95em;
+  }
+  summary {
+    cursor: pointer;
+    font-weight: 600;
+  }
+  .pm-device-actions {
+    margin-top: 0.5em;
+  }
+}
+.pm-boot-request[data-status="pending"] {
+  border-color: var(--pm-accent-soft-border);
+}
+.pm-boot-ok {
+  color: var(--pm-success);
+  font-size: 0.9em;
+}
+.pm-boot-pcrs {
+  border-collapse: collapse;
+  font-size: 0.8em;
+  margin: 0.4em 0;
+  th,
+  td {
+    padding: 0.15em 0.6em 0.15em 0;
+    text-align: left;
+  }
+  td:nth-child(2),
+  td:nth-child(3) {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  .pm-boot-mismatch td {
+    color: var(--pm-danger);
+  }
+}
+.pm-boot-pcr-set {
+  font-size: 0.9em;
+  margin: 0.3em 0;
+}
+.pm-check-row {
+  display: block;
+  font-size: 0.9em;
+  margin: 0.2em 0;
+  input {
+    display: inline;
+    width: auto;
+  }
+}
