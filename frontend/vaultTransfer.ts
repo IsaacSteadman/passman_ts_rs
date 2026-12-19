@@ -39,7 +39,7 @@ interface ExportDocument {
 }
 
 /** Version 1: the key is Argon2id (the app's parameters) of the password
- *  with `salt`; `data` is an XChaCha20-Poly1305 blob of a snapshot or a legacy export document. */
+ *  with `salt`; `data` is an XChaCha20-Poly1305 blob of a snapshot. */
 interface BackupFile {
   format: typeof BACKUP_FORMAT;
   version: 1;
@@ -207,26 +207,20 @@ function fromJson(parsed: unknown): ImportSource {
           throw new ImportError("Wrong backup password, or a damaged backup.");
         }
         const doc = JSON.parse(new TextDecoder().decode(plaintext));
-        if (doc?.format === "passman-snapshot") {
-          if (doc.version !== 1)
-            throw new ImportError("Unsupported backup version.");
-          const snapshot = doc as Snapshot;
-          checkSnapshot(snapshot.vault);
-          if (snapshot.shared !== undefined) {
-            if (!Array.isArray(snapshot.shared))
-              throw new ImportError("Invalid shared vault list.");
-            for (const item of snapshot.shared) {
-              if (typeof item.name !== "string")
-                throw new ImportError("Invalid shared vault name.");
-              checkSnapshot(item.vault);
-            }
+        if (doc?.format !== "passman-snapshot" || doc.version !== 1)
+          throw new ImportError("Unsupported backup format or version.");
+        const snapshot = doc as Snapshot;
+        checkSnapshot(snapshot.vault);
+        if (snapshot.shared !== undefined) {
+          if (!Array.isArray(snapshot.shared))
+            throw new ImportError("Invalid shared vault list.");
+          for (const item of snapshot.shared) {
+            if (typeof item.name !== "string")
+              throw new ImportError("Invalid shared vault name.");
+            checkSnapshot(item.vault);
           }
-          return snapshot;
         }
-        const source = fromJson(doc);
-        if (source.kind !== "tables")
-          throw new ImportError("This backup is damaged.");
-        return { vault: { tables: source.tables, history: [] } };
+        return snapshot;
       },
     };
   }

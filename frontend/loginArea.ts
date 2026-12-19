@@ -11,11 +11,7 @@ import {
   toBase64Url,
 } from "./passman_crypto_glue";
 import { serverFetch, serverUrl } from "./serverOrigin";
-import {
-  type CellValue,
-  type PassTableColumn,
-  type VaultRoot,
-} from "./PassTable";
+import type { VaultRoot } from "./PassTable";
 
 /** A version of the vault as stored on the server. */
 export interface SyncedVault {
@@ -48,45 +44,18 @@ export interface LoginResult {
   keysChanged: boolean;
 }
 
-/** Vaults saved before tables had ids were a bare array of these. */
-type LegacyTable = {
-  name?: string;
-  columns?: {
-    label?: string;
-    type?: PassTableColumn["type"];
-    data?: CellValue[];
-  }[];
-};
-
 /** Decrypts and parses a vault downloaded from the server (throws on failure). */
 export function decodeVault(
   encryptionKey: Uint8Array,
   blob: Uint8Array,
 ): VaultRoot {
   const plaintext = decryptBlob(encryptionKey, blob);
-  const parsed: unknown = JSON.parse(new TextDecoder().decode(plaintext));
-  if (!Array.isArray(parsed)) return parsed as VaultRoot;
-  // Migration: old format (PassTableData[] without ids)
-  return {
-    tables: (parsed as LegacyTable[]).map((table) => {
-      const numRows = table.columns?.[0]?.data?.length ?? 0;
-      return {
-        id: crypto.randomUUID(),
-        rowIds: Array.from({ length: numRows }, () => crypto.randomUUID()),
-        name: table.name ?? "Table",
-        columns: (table.columns ?? []).map(
-          (col) =>
-            ({
-              id: crypto.randomUUID(),
-              label: col.label ?? "Column",
-              type: col.type ?? "textarea",
-              data: col.data ?? [],
-            }) as PassTableColumn,
-        ),
-      };
-    }),
-    history: [],
-  };
+  const parsed = JSON.parse(
+    new TextDecoder().decode(plaintext),
+  ) as Partial<VaultRoot> | null;
+  if (!Array.isArray(parsed?.tables) || !Array.isArray(parsed.history))
+    throw new Error("Unsupported or damaged vault.");
+  return parsed as VaultRoot;
 }
 
 /** Derives the auth and encryption keys for a given username + password. */

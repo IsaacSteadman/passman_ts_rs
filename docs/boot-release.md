@@ -261,9 +261,8 @@ runs through enrolling, approving, a PCR change and denying with it.
 ## Limitations
 
 - **Recovery.** A full encrypted personal backup now contains the original
-  release secrets, policies and disk-key tables. Older table-only backups
-  and plain exports lack the release secrets. If those are your only copies,
-  you must re-enroll and update the boot image. After restoring, check the
+  release secrets, policies and disk-key tables. Plain exports lack the
+  release secrets. After restoring, check the
   enrolled keys and PCRs against trusted records before using **Update server**
   on a replacement server. A file cannot establish that it contains the
   latest policy. Server ownership, audit records and first-request clocks

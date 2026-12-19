@@ -93,7 +93,7 @@ encrypted selection. Machine transfers include the private release key.
 Select the tables containing the matching disk keys separately. Plain JSON
 exports are limited to checked tables and expose all their secrets. Imports
 add independent copies. Check the desired enrollments in the preview.
-Duplicate machine IDs stop the import. Older encrypted table files still work.
+Duplicate machine IDs stop the import.
 
 To share, choose a writable shared vault and copy the checked items. Use
 **Refresh choices** after changes. All members can retain the private keys.
