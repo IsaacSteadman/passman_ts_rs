@@ -197,7 +197,23 @@
               class="pm-auth-submit"
             />
           </form>
+          <button type="button" class="pm-btn pm-btn-ghost" id="open-offline">Open offline backup</button>
         </div>
+
+        <dialog id="offline-backup">
+          <button type="button" class="pm-btn pm-btn-ghost">Close backup</button>
+          <h2>Offline backup</h2>
+          <form method="dialog">
+            <label>Encrypted backup <input type="file" accept=".passman,application/octet-stream,application/json" /></label>
+            <div hidden class="pm-form-field">
+              <label hidden>Original vault username <input name="offline-user" autocomplete="off" /></label>
+              <label><span>Backup password</span> <input name="offline-pass" type="password" autocomplete="off" required /></label>
+              <button type="submit" class="pm-btn pm-btn-primary">Unlock offline</button>
+            </div>
+          </form>
+          <p role="status"></p>
+          <section></section>
+        </dialog>
 
         <!-- ── REGISTER ──────────────────────────────────────────── -->
         <div id="register" style="display: none">
@@ -659,6 +675,7 @@
         <!-- /passgen-panel -->
 
         <!-- Import & Export: backups, exports and other managers' CSV files -->
+        <details id="onedrive-setup" class="pm-chg-pass-details"><summary>OneDrive backup setup</summary></details>
         <details name="import-export" class="pm-chg-pass-details">
           <summary>
             <svg
@@ -679,7 +696,7 @@
             Import &amp; Export
           </summary>
           <div class="pm-chg-pass-body">
-            <form name="backup">
+            <form name="backup" method="dialog">
               <p class="pm-device-status">
                 <strong>Encrypted backup.</strong> Includes your personal vault,
                 sharing identity, machine release keys
@@ -687,6 +704,13 @@
                 have synced first. Server settings and other accounts are
                 excluded.
               </p>
+              <fieldset>
+                <legend>How should this file unlock?</legend>
+                <label><input type="radio" name="backup-mode" value="password" checked /> Separate backup password</label>
+                <p>Use a unique password for transfers. Losing it makes this file unrecoverable. Anyone with it and the file can read the contents.</p>
+                <label><input type="radio" name="backup-mode" value="account" /> Vault username and master password</label>
+                <p>Remember fewer passwords. Anyone with the file can try guesses offline. Changing your master password later leaves this copy protected by the old password. Never share your master password.</p>
+              </fieldset>
               <div class="pm-form-field">
                 <label for="backup-pass">Backup password</label>
                 <input
@@ -762,7 +786,7 @@
               </div>
             </div>
 
-            <form name="import" class="pm-device-subsection">
+            <form name="import" method="dialog" class="pm-device-subsection">
               <p class="pm-device-status">
                 <strong>Import.</strong> A Passman backup or export, or a CSV
                 file exported from Bitwarden, 1Password, Chrome, Firefox or
@@ -779,6 +803,9 @@
               </div>
               <!-- Shown for encrypted backups -->
               <div name="import-unlock" class="pm-form-field" hidden>
+                <label hidden>Original vault username
+                  <input name="import-user" autocomplete="off" />
+                </label>
                 <label for="import-pass">Backup password</label>
                 <input
                   type="password"

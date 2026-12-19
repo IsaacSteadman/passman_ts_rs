@@ -73,8 +73,23 @@ server.
 
 ## Personal backups and transfers
 
-In **Import & Export**, download a full encrypted backup with a separate,
-strong passphrase. It includes the personal vault's tables, history (including
+In **Import & Export**, choose a separate backup password (the default)
+or your vault username and current master password. The file records the
+unlock mode. Your username stays encrypted. Account mode checks the master
+password locally and uses a separate backup salt and derivation context.
+After a password change, old copies still require the credentials from
+when they were created. Anyone with a copy can attempt offline guesses.
+Use a separate password for transfers to avoid disclosing your master password.
+
+Choose **Open offline backup** on the login screen or during Android setup.
+The viewer shows tables and enrollment names without contacting the server
+or importing the file. It closes after five minutes or when hidden. It
+cannot approve boot requests. The web app must already be available offline.
+
+**OneDrive backup setup** in the web and Android apps and browser extension
+explains tenant provisioning. It does not connect an account or upload files.
+
+A full backup includes the personal vault's tables, history (including
 deleted values), revision, sharing identity and contacts, machine policies and
 private release keys. It also captures the current contents and current-epoch
 history of accepted shared vaults loaded on this device. Let sharing finish

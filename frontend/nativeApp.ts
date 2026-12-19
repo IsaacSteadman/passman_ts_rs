@@ -255,7 +255,7 @@ const keystoreProtector: KeyProtector = {
 
 export interface NativeConfig {
   /** The server's origin. */
-  server: string;
+  server?: string;
   /** Set when the app only accepts the server's certificate key it had when
    *  it was set up: that key's SHA-256 fingerprint. */
   pinnedKey: string | null;
@@ -264,7 +264,7 @@ export interface NativeConfig {
 /** Hooks the app into the rest of the web app. */
 export async function startNativeApp(): Promise<NativeConfig> {
   const config = await callNative<NativeConfig>("config");
-  setServerOrigin(config.server);
+  if (config.server) setServerOrigin(config.server);
   setServerTransport(nativeFetch);
   setKeyProtector(keystoreProtector);
   setClipboardWriter((text) => void callNative("copy", { text }));

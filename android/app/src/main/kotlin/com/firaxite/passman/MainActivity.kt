@@ -10,7 +10,7 @@ class MainActivity : PageHost() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (ServerSettings(this).origin == null) {
+        if (ServerSettings(this).origin == null && !intent.getBooleanExtra("offline", false)) {
             startActivity(Intent(this, SetupActivity::class.java))
             finish()
             return

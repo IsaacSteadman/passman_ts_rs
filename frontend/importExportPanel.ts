@@ -20,6 +20,7 @@ export interface ImportExportPanelHandle {
 export function initImportExportPanel(
   getVault: () => VaultRoot | null,
   account: () => Snapshot["account"],
+  verifyMaster: (password: string) => boolean,
   shared: () => NonNullable<Snapshot["shared"]>,
   share: (id: string, selection: VaultRoot) => Promise<void>,
   destinations: () => { id: string; name: string }[],
@@ -44,6 +45,20 @@ export function initImportExportPanel(
   );
   const backupStatus = field<HTMLElement>("[name='backup-status']");
 
+  const useAccount = field<HTMLInputElement>(
+    "input[name=backup-mode][value=account]",
+  );
+  function updateMode() {
+    backupPass.value = backupConfirm.value = "";
+    backupConfirm.parentElement!.hidden = useAccount.checked;
+    field("label[for=backup-pass]").textContent = useAccount.checked
+      ? "Current master password"
+      : "Backup password";
+    backupStatus.textContent = "";
+  }
+  backupForm
+    .querySelectorAll("[name=backup-mode]")
+    .forEach((r) => r.addEventListener("change", updateMode));
   const choices = field<HTMLElement>("[name=choices]");
   const dest = document.createElement("select");
   dest.setAttribute("aria-label", "Destination shared vault");
@@ -148,7 +163,8 @@ export function initImportExportPanel(
       backupStatus.textContent = "Choose a password for the backup.";
       return;
     }
-    if (backupPass.value !== backupConfirm.value) {
+    const accountMode = useAccount.checked;
+    if (!accountMode && backupPass.value !== backupConfirm.value) {
       backupStatus.textContent = "The passwords don't match.";
       return;
     }
@@ -157,9 +173,16 @@ export function initImportExportPanel(
     try {
       await nextFrame(); // show the status: deriving the key takes a moment
       if (getVault() !== vault || !backupPass.value) return;
+      if (accountMode && !verifyMaster(backupPass.value))
+        throw new ImportError("Incorrect current master password.");
       download(
         `passman-${partial ? "selection" : "backup"}-${today()}.passman`,
-        encryptBackup(snapshot, backupPass.value),
+        encryptBackup(
+          snapshot,
+          backupPass.value,
+          accountMode ? "account" : "password",
+          account()?.username,
+        ),
         "application/octet-stream",
       );
       backupPass.value = backupConfirm.value = "";
@@ -207,6 +230,7 @@ export function initImportExportPanel(
   const importForm = field<HTMLFormElement>("form[name='import']");
   const fileInput = field<HTMLInputElement>("input[name='import-file']");
   const unlockField = field<HTMLElement>("[name='import-unlock']");
+  const importUser = field<HTMLInputElement>("[name=import-user]");
   const importPass = field<HTMLInputElement>("input[name='import-pass']");
   const preview = field<HTMLElement>("[name='import-preview']");
   const unlockButton = field<HTMLButtonElement>("button[name='unlock-import']");
@@ -217,14 +241,15 @@ export function initImportExportPanel(
   const importStatus = field<HTMLElement>("[name='import-status']");
 
   /** A backup waiting for its password. */
-  let unlockBackup: ((password: string) => Snapshot) | null = null;
+  let unlockBackup: ((password: string, username?: string) => Snapshot) | null =
+    null;
   /** Tables read from the file, waiting to be confirmed. */
   let pending: Snapshot | null = null;
 
   function resetImport(): void {
     unlockBackup = null;
     pending = null;
-    importPass.value = "";
+    importUser.value = importPass.value = "";
     fileInput.value = "";
     preview.replaceChildren();
     for (const el of [
@@ -240,7 +265,7 @@ export function initImportExportPanel(
   function showPreview(snapshot: Snapshot, warnings: string[]): void {
     const { tables, boot } = snapshot.vault;
     unlockBackup = null;
-    importPass.value = "";
+    importUser.value = importPass.value = "";
     unlockField.hidden = unlockButton.hidden = true;
     if (!tables.length && !boot?.machines.length && !snapshot.account) {
       importStatus.textContent = "The file has nothing to import.";
@@ -334,7 +359,7 @@ export function initImportExportPanel(
     unlockBackup = null;
     pending = null;
     preview.hidden = importButton.hidden = true;
-    importPass.value = "";
+    importUser.value = importPass.value = "";
     unlockField.hidden = unlockButton.hidden = true;
     preview.replaceChildren();
     if (file == null) return;
@@ -344,7 +369,12 @@ export function initImportExportPanel(
       if (source.kind === "backup") {
         unlockBackup = source.unlock;
         unlockField.hidden = unlockButton.hidden = cancelButton.hidden = false;
-        importPass.focus();
+        const needsUser = source.mode === "account";
+        importUser.parentElement!.hidden = !needsUser;
+        field("label[for=import-pass]").textContent = needsUser
+          ? "Master password at backup time"
+          : "Backup password";
+        (needsUser ? importUser : importPass).focus();
       } else {
         showPreview(
           { vault: { tables: source.tables, history: [] } },
@@ -365,7 +395,7 @@ export function initImportExportPanel(
       importStatus.textContent = "Opening…";
       try {
         await nextFrame();
-        const tables = unlockBackup(importPass.value);
+        const tables = unlockBackup(importPass.value, importUser.value);
         importStatus.textContent = "";
         showPreview(tables, []);
       } catch (e) {
@@ -468,6 +498,10 @@ export function initImportExportPanel(
       resetImport();
       backupPass.value = backupConfirm.value = "";
       backupStatus.textContent = importStatus.textContent = "";
+      field<HTMLInputElement>(
+        "input[name=backup-mode][value=password]",
+      ).checked = true;
+      updateMode();
       includeHistory.checked = true;
       choices.replaceChildren();
       dest.replaceChildren();

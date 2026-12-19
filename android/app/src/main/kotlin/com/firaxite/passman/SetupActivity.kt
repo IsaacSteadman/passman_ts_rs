@@ -81,6 +81,12 @@ class SetupActivity : Activity() {
             setOnClickListener { use() }
         }
         column.addView(useButton)
+        if (settings.origin == null) column.addView(Button(this).apply {
+            text = "Open offline backup"
+            setOnClickListener {
+                startActivity(Intent(this@SetupActivity, MainActivity::class.java).putExtra("offline", true))
+            }
+        })
         setContentView(ScrollView(this).apply { addView(column) })
     }
 

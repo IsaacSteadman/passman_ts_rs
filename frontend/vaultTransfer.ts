@@ -43,6 +43,7 @@ interface ExportDocument {
 interface BackupFile {
   format: typeof BACKUP_FORMAT;
   version: 1;
+  mode: BackupMode;
   salt: string;
   data: string;
 }
@@ -133,19 +134,48 @@ function checkSnapshot(v: VaultRoot): void {
   }
 }
 
-export function encryptBackup(snapshot: Snapshot, password: string): string {
+export type BackupMode = "password" | "account";
+
+function backupKey(
+  mode: BackupMode,
+  password: string,
+  salt: Uint8Array,
+  username?: string,
+) {
+  if (mode === "account" && !username)
+    throw new ImportError("Enter the original vault username.");
+  return deriveKey(
+    mode === "account"
+      ? JSON.stringify(["passman-backup-account-v1", username, password])
+      : password,
+    salt,
+  );
+}
+
+export function encryptBackup(
+  snapshot: Snapshot,
+  password: string,
+  mode: BackupMode,
+  username?: string,
+): string {
   checkSnapshot(snapshot.vault);
   snapshot.shared?.forEach((s) => checkSnapshot(s.vault));
   const salt = crypto.getRandomValues(new Uint8Array(SALT_LEN));
   const data = encryptBlob(
-    deriveKey(password, salt),
+    backupKey(mode, password, salt, username),
     new TextEncoder().encode(
-      JSON.stringify({ format: "passman-snapshot", version: 1, ...snapshot }),
+      JSON.stringify({
+        format: "passman-snapshot",
+        version: 1,
+        mode,
+        ...snapshot,
+      }),
     ),
   );
   const backup: BackupFile = {
     format: BACKUP_FORMAT,
     version: 1,
+    mode,
     salt: toBase64(salt),
     data: toBase64(data),
   };
@@ -163,7 +193,11 @@ export class ImportError extends Error {}
  *  its password first. */
 export type ImportSource =
   | { kind: "tables"; tables: PassTableData[]; warnings: string[] }
-  | { kind: "backup"; unlock(password: string): Snapshot };
+  | {
+      kind: "backup";
+      mode: BackupMode;
+      unlock(password: string, username?: string): Snapshot;
+    };
 
 export async function readImportFile(file: File): Promise<ImportSource> {
   if (file.size > MAX_IMPORT_BYTES)
@@ -193,21 +227,34 @@ function fromJson(parsed: unknown): ImportSource {
       throw new ImportError(
         "This backup was made by a newer version of Passman, or is damaged.",
       );
+    const mode = parsed.mode === undefined ? "password" : parsed.mode;
+    if (mode !== "password" && mode !== "account")
+      throw new ImportError("Unknown backup unlock mode.");
     const salt = fromBase64(parsed.salt);
     const data = fromBase64(parsed.data);
     if (salt.byteLength !== SALT_LEN)
       throw new ImportError("This backup is damaged.");
     return {
       kind: "backup",
-      unlock(password) {
+      mode,
+      unlock(password, username) {
+        const key = backupKey(mode, password, salt, username);
         let plaintext: Uint8Array;
         try {
-          plaintext = decryptBlob(deriveKey(password, salt), data);
+          plaintext = decryptBlob(key, data);
         } catch {
-          throw new ImportError("Wrong backup password, or a damaged backup.");
+          throw new ImportError(
+            mode === "account"
+              ? "Wrong username or master password, or a damaged backup."
+              : "Wrong backup password, or a damaged backup.",
+          );
         }
         const doc = JSON.parse(new TextDecoder().decode(plaintext));
-        if (doc?.format !== "passman-snapshot" || doc.version !== 1)
+        if (
+          doc?.format !== "passman-snapshot" ||
+          doc.version !== 1 ||
+          doc.mode !== parsed.mode
+        )
           throw new ImportError("Unsupported backup format or version.");
         const snapshot = doc as Snapshot;
         checkSnapshot(snapshot.vault);

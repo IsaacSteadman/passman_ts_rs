@@ -246,6 +246,59 @@ test.describe("Import & Export", () => {
     }
   });
 
+  for (const mode of ["password", "account"]) {
+    test(`opens a backup offline in ${mode} mode without a server session`, async ({
+      page,
+      context,
+    }) => {
+      const user = uniqueUsername();
+      await registerAndLogin(page, user);
+      await chooseFile(page, "chrome.csv", CHROME_CSV);
+      await confirmImport(page);
+      await page.check(`input[name=backup-mode][value=${mode}]`);
+      const pass = mode === "account" ? PASSWORD : BACKUP_PASSWORD;
+      if (mode === "account") {
+        await page.fill("#backup-pass", "invalid");
+        await page.click("[name=download-backup]");
+        await expect(page.locator("[name=backup-status]")).toContainText(
+          "Incorrect current master password",
+        );
+      } else await page.fill("#backup-pass-confirm", pass);
+      await page.fill("#backup-pass", pass);
+      const download = page.waitForEvent("download");
+      await page.click("[name=download-backup]");
+      const bytes = await readFile(await (await download).path());
+      expect(JSON.parse(bytes.toString()).mode).toBe(mode);
+      expect(bytes.toString()).not.toContain(user);
+      await page.goto("/");
+      await page.waitForLoadState("networkidle");
+      await context.setOffline(true);
+      await page.click("#open-offline");
+      const dialog = page.locator("#offline-backup");
+      await dialog
+        .locator("input[type=file]")
+        .setInputFiles({
+          name: "test.passman",
+          mimeType: "application/octet-stream",
+          buffer: bytes,
+        });
+      await dialog.locator("[name=offline-pass]").fill(pass);
+      const name = dialog.locator("[name=offline-user]");
+      if (mode === "account") {
+        await name.fill("wrong");
+        await dialog.getByRole("button", { name: "Unlock offline" }).click();
+        await expect(dialog).toContainText("Wrong username");
+        await name.fill(user);
+      } else await expect(name).toBeHidden();
+      await dialog.getByRole("button", { name: "Unlock offline" }).click();
+      await expect(dialog.locator(".pm-card-name")).toHaveText(
+        "Imported from chrome.csv",
+      );
+      await dialog.getByText("Close backup").click();
+      await expect(dialog.locator(".pm-card-name")).toHaveCount(0);
+    });
+  }
+
   test("an unencrypted export has the tables but not the history", async ({
     page,
   }) => {

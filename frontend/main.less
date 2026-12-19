@@ -1637,3 +1637,23 @@ a {
     width: auto;
   }
 }
+
+#offline-backup {
+  background: var(--pm-bg);
+  color: var(--pm-text);
+  border: 1px solid var(--pm-border);
+  border-radius: 12px;
+  max-width: min(95vw, 80rem);
+  max-height: 90vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  &::backdrop { background: var(--pm-backdrop); }
+}
+
+#onedrive-setup, fieldset[name="selection"], form[name="backup"] fieldset {
+  overflow-wrap: anywhere;
+  min-width: 0;
+  line-height: 1.5;
+  margin-block: 0.75rem;
+  select { max-width: 100%; }
+}

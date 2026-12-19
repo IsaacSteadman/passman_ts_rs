@@ -1,3 +1,4 @@
+import {initOneDriveGuide} from "../frontend/oneDriveGuide";
 // The extension's popup: unlocks the account on the user's Passman server,
 // lists the logins for the current tab's site (and finds others), fills them
 // into the page, and saves new ones in the user's own vault. Logins from
@@ -752,6 +753,7 @@ lockMinutesSelect.addEventListener("change", async () => {
 // ── Starting ──────────────────────────────────────────────────────────────
 
 async function start(): Promise<void> {
+  initOneDriveGuide();
   await initWasm();
   settings = await loadSettings();
   const tabId = params.get("tab");

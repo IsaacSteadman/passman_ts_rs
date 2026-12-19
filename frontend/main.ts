@@ -1,4 +1,10 @@
-import { initWasm } from "./passman_crypto_glue";
+import { initOfflineBackup } from "./offlineBackup";
+import { initOneDriveGuide } from "./oneDriveGuide";
+import {
+  deriveAccountKeys,
+  toBase64Url,
+  initWasm,
+} from "./passman_crypto_glue";
 import {
   initLoginArea,
   credentialHeaders,
@@ -33,8 +39,9 @@ if (!inNativeApp && "serviceWorker" in navigator) {
 }
 
 /** Shows the Android app's server, which it lets the user change. */
-async function showNativeServer(): Promise<void> {
+async function showNativeServer(): Promise<boolean> {
   const { server, pinnedKey } = await startNativeApp();
+  if (!server) return false;
   const box = document.querySelector(".pm-native-server") as HTMLElement;
   box.hidden = false;
   box.querySelector("[name=native-server]")!.textContent = server;
@@ -44,6 +51,7 @@ async function showNativeServer(): Promise<void> {
   box
     .querySelector("button[name=change-server]")!
     .addEventListener("click", () => void callNative("changeServer"));
+  return true;
 }
 
 document.addEventListener("DOMContentLoaded", async () => {
@@ -64,7 +72,15 @@ document.addEventListener("DOMContentLoaded", async () => {
         ? "text"
         : "password";
     });
-  if (inNativeApp) await showNativeServer();
+  if (inNativeApp && !(await showNativeServer())) {
+    await initWasm();
+    const open = document.getElementById("open-offline")!;
+    const dialog = document.getElementById("offline-backup")!;
+    document.querySelector(".pm-auth-card")!.replaceChildren(open, dialog);
+    initOfflineBackup();
+    open.click();
+    return;
+  }
 
   // Prefill server access params from URL query params if present
   const urlParams = new URLSearchParams(window.location.search);
@@ -87,6 +103,8 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
 
   await initWasm();
+  initOfflineBackup();
+  initOneDriveGuide();
 
   const loginDiv = document.querySelector("div#login") as HTMLDivElement;
   const registerDiv = document.querySelector("div#register") as HTMLDivElement;
@@ -128,6 +146,14 @@ document.addEventListener("DOMContentLoaded", async () => {
       return session
         ? { username: session.username, serverNs: session.serverNs }
         : undefined;
+    },
+    (password) => {
+      const session = contentHandle.getSession();
+      return (
+        !!session &&
+        toBase64Url(deriveAccountKeys(session.username, password).authKey) ===
+          session.authKeyB64
+      );
     },
     () => sharedVaultsHandle.snapshots(),
     (id, selection) => sharedVaultsHandle.share(id, selection),
