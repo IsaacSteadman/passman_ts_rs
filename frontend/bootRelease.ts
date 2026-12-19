@@ -219,6 +219,16 @@ function timeText(millis: number): string {
   return new Date(millis).toLocaleString();
 }
 
+/** "45 min left", or "71 h 59 min left" (a request waits up to 72 hours). */
+function timeLeftText(secs: number): string {
+  const minutes = Math.ceil(secs / 60);
+  if (minutes < 60) return `${minutes} min left`;
+  const hours = Math.floor(minutes / 60);
+  return minutes % 60 === 0
+    ? `${hours} h left`
+    : `${hours} h ${minutes % 60} min left`;
+}
+
 export function initBootPanel(
   root: HTMLElement,
   deps: BootPanelDeps,
@@ -366,7 +376,7 @@ export function initBootPanel(
       }
     const attestation = local ?? info.attestation;
     const statusText = {
-      pending: `waiting for you (${Math.ceil(info.expiresInSecs / 60)} min left)`,
+      pending: `waiting for you (${timeLeftText(info.expiresInSecs)})`,
       approved: "approved",
       denied: `denied${info.reason ? `: ${info.reason}` : ""}`,
       expired: "expired",

@@ -136,8 +136,17 @@ now (like PCR 1) can be enforced later with *Enforced PCRs…*.
 
    The machine checks VK's signature with the public key in its boot image,
    decapsulates, decrypts, and checks each key against its id. A request
-   expires after 10 minutes unanswered; an answer can be fetched for 5
-   minutes after it's given.
+   waits up to 72 hours for the owner, so a machine that powers on while
+   they're away can still be given its keys; an answer can be fetched for 5
+   minutes after it's given. The machine keeps its one-time key in memory
+   while it waits (a reboot loses it, and starts a new request).
+
+   Requests and answers are kept with the machine's registration, so a
+   restart of the server (a deploy, a backup) doesn't lose them. A machine
+   that can't connect, or gets a 5xx, should wait a few seconds and ask for
+   the same nonce again; only a 404 means the request is gone and it has to
+   start over from step 1. A newer request from the same machine replaces
+   one still waiting.
 
 Failures are `{"type": "E_…", "message": …}`. An unknown machine or nonce,
 or a request that fails the checks (`E_REFUSED`), counts as a failed login

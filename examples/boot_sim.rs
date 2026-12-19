@@ -213,12 +213,31 @@ async fn boot(args: &Args) -> anyhow::Result<bool> {
     }
     eprintln!("waiting for the owner's answer…");
     loop {
-        let mut response = client
-            .get(format!("{server}/boot/v1/result/{}?wait=55", request.nonce))
-            .send()
-            .await
-            .map_err(|e| anyhow!("result: {e}"))?;
-        let body: Value = response.json().limit(1 << 20).await?;
+        // the server keeps the request through a restart (a deploy, a
+        // backup), so a dropped connection or a 5xx means ask again shortly
+        let url = format!("{server}/boot/v1/result/{}?wait=55", request.nonce);
+        let body: Value = match client.get(url).send().await {
+            Ok(mut response) if !response.status().is_server_error() => {
+                match response.json().limit(1 << 20).await {
+                    Ok(body) => body,
+                    Err(e) => {
+                        eprintln!("result: {e}; asking again in 5 s");
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        continue;
+                    }
+                }
+            }
+            Ok(response) => {
+                eprintln!("result: {}; asking again in 5 s", response.status());
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                continue;
+            }
+            Err(e) => {
+                eprintln!("result: {e}; asking again in 5 s");
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                continue;
+            }
+        };
         match body["status"].as_str() {
             Some("pending") => continue,
             Some("approved") => {

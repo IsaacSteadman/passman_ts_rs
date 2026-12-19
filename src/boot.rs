@@ -13,9 +13,10 @@
 //! The server never sees a disk key or a release key: it can refuse or
 //! delay a boot, never unlock a disk.
 //!
-//! Registrations and each machine's audit log are kept in
-//! `server_data/.boot/machines/<machine id>.json`; nonces and requests only
-//! in memory (a restart makes waiting machines ask again).
+//! Registrations, each machine's audit log and its requests are kept in
+//! `server_data/.boot/machines/<machine id>.json`, so a restart (a deploy,
+//! a backup) doesn't cut off a machine that's waiting; nonces only in memory
+//! (a machine that loses one asks for another).
 
 use crate::shared_vaults::{create_private_dir, sync_parent, write_atomic};
 use passman_crypto::boot::{
@@ -24,6 +25,7 @@ use passman_crypto::boot::{
 };
 use passman_crypto::sharing::{b64_decode_pub, b64_encode};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
@@ -34,8 +36,9 @@ use tokio::sync::{Mutex, watch};
 
 /// How long a nonce can be used.
 pub const CHALLENGE_TTL: Duration = Duration::from_secs(5 * 60);
-/// How long the owner has to answer a request.
-pub const REQUEST_TTL: Duration = Duration::from_secs(10 * 60);
+/// How long the owner has to answer a request: a machine that has powered
+/// on can be given its keys for up to 72 hours.
+pub const REQUEST_TTL: Duration = Duration::from_secs(72 * 60 * 60);
 /// How long an answer stays available to the machine.
 pub const ANSWERED_TTL: Duration = Duration::from_secs(5 * 60);
 /// Unused nonces per machine; past this, the oldest of the address holding
@@ -116,7 +119,7 @@ struct Challenge {
     issued: Instant,
 }
 
-#[derive(Serialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "status", rename_all = "camelCase")]
 pub enum Outcome {
     Pending,
@@ -134,9 +137,61 @@ struct Pending {
     received_at: u64,
     /// Until the owner answers, when it expires; after, when it's forgotten.
     deadline: Instant,
-    deny_token: [u8; 32],
+    /// SHA-256 of the notification's deny token (only the notification has
+    /// the token, so a copy of the data can't deny anything).
+    deny_token_hash: [u8; 32],
     delivered: bool,
     outcome: watch::Sender<Outcome>,
+}
+
+/// A request as kept in its machine's file.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredRequest {
+    nonce: String,
+    request: ReleaseRequest,
+    attestation: Attestation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ip: Option<String>,
+    received_at: u64,
+    /// `Pending::deadline` as Unix time in milliseconds.
+    deadline: u64,
+    deny_token_hash: String,
+    #[serde(default)]
+    delivered: bool,
+    outcome: Outcome,
+}
+
+/// A machine's file. Releases before requests were kept read it as a
+/// `Machine` (which ignores `requests`), so rolling back still works.
+#[derive(Serialize)]
+struct MachineFile<'a> {
+    #[serde(flatten)]
+    machine: &'a Machine,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    requests: Vec<StoredRequest>,
+}
+
+/// A machine file's requests (its registration is read as a `Machine`:
+/// serde's flatten can't read the PCR maps' number keys). Read one by one:
+/// one that can't be read is dropped (its machine asks again) rather than
+/// keeping the server from starting.
+#[derive(Deserialize)]
+struct LoadedRequests {
+    #[serde(default)]
+    requests: Vec<serde_json::Value>,
+}
+
+/// `deadline` as Unix time in milliseconds.
+fn deadline_millis(deadline: Instant, now: Instant, now_ms: u64) -> u64 {
+    let left = deadline.saturating_duration_since(now).as_millis();
+    now_ms.saturating_add(u64::try_from(left).unwrap_or(u64::MAX))
+}
+
+/// A stored deadline as an `Instant`, at most `cap` away (in case the clock
+/// was wrong when it was written).
+fn deadline_instant(deadline_ms: u64, now: Instant, now_ms: u64, cap: Duration) -> Instant {
+    now + Duration::from_millis(deadline_ms.saturating_sub(now_ms)).min(cap)
 }
 
 /// A request as the owner sees it.
@@ -225,7 +280,7 @@ fn clean_reason(reason: &str) -> String {
 
 impl Inner {
     /// Drops used-up nonces, expires unanswered requests and forgets old
-    /// answers; returns the machines whose audit log changed.
+    /// answers; returns the machines whose file changed.
     fn sweep(&mut self, now: Instant) -> Vec<String> {
         self.challenges
             .retain(|_, c| now.duration_since(c.issued) < CHALLENGE_TTL);
@@ -250,11 +305,14 @@ impl Inner {
                 }
             } else {
                 forget.push(nonce.clone());
+                changed.push(pending.machine_id.clone());
             }
         }
         for nonce in forget {
             self.requests.remove(&nonce);
         }
+        changed.sort();
+        changed.dedup();
         changed
     }
 }
@@ -265,6 +323,8 @@ impl BootRegistry {
         let dir = dir.join("machines");
         create_private_dir(&dir).await?;
         let mut machines = HashMap::new();
+        let mut requests = HashMap::new();
+        let (now, now_ms) = (Instant::now(), now_millis());
         let mut entries = tokio::fs::read_dir(&dir).await?;
         while let Some(entry) = entries.next_entry().await? {
             let name = entry.file_name();
@@ -274,8 +334,46 @@ impl BootRegistry {
             if !valid_machine_id(id) {
                 continue;
             }
-            let machine: Machine = serde_json::from_slice(&tokio::fs::read(entry.path()).await?)
-                .map_err(|e| anyhow::anyhow!("{:?}: {e}", entry.path()))?;
+            let data = tokio::fs::read(entry.path()).await?;
+            let read_error = |e: serde_json::Error| anyhow::anyhow!("{:?}: {e}", entry.path());
+            let machine: Machine = serde_json::from_slice(&data).map_err(read_error)?;
+            let loaded: LoadedRequests = serde_json::from_slice(&data).map_err(read_error)?;
+            for value in loaded.requests {
+                let stored: StoredRequest = match serde_json::from_value(value) {
+                    Ok(stored) => stored,
+                    Err(e) => {
+                        eprintln!("Dropped a boot request of {id} that can't be read: {e}");
+                        continue;
+                    }
+                };
+                let Some(deny_token_hash) = b64_decode_pub(&stored.deny_token_hash)
+                    .ok()
+                    .and_then(|h| <[u8; 32]>::try_from(h).ok())
+                else {
+                    eprintln!("Dropped a boot request of {id} that can't be read: bad token hash");
+                    continue;
+                };
+                let cap = if stored.outcome == Outcome::Pending {
+                    REQUEST_TTL
+                } else {
+                    ANSWERED_TTL
+                };
+                requests.insert(
+                    stored.nonce,
+                    Pending {
+                        machine_id: id.to_string(),
+                        owner: machine.owner.clone(),
+                        request: stored.request,
+                        attestation: stored.attestation,
+                        ip: stored.ip,
+                        received_at: stored.received_at,
+                        deadline: deadline_instant(stored.deadline, now, now_ms, cap),
+                        deny_token_hash,
+                        delivered: stored.delivered,
+                        outcome: watch::channel(stored.outcome).0,
+                    },
+                );
+            }
             machines.insert(id.to_string(), machine);
         }
         Ok(Self {
@@ -283,7 +381,7 @@ impl BootRegistry {
             inner: Mutex::new(Inner {
                 machines,
                 challenges: HashMap::new(),
-                requests: HashMap::new(),
+                requests,
             }),
         })
     }
@@ -292,7 +390,26 @@ impl BootRegistry {
         let path = self.dir.join(format!("{machine_id}.json"));
         let result = match inner.machines.get(machine_id) {
             Some(machine) => {
-                let data = serde_json::to_vec(machine).map_err(|e| BootError::Io(e.to_string()))?;
+                let (now, now_ms) = (Instant::now(), now_millis());
+                let mut requests: Vec<StoredRequest> = inner
+                    .requests
+                    .iter()
+                    .filter(|(_, p)| p.machine_id == machine_id)
+                    .map(|(nonce, p)| StoredRequest {
+                        nonce: nonce.clone(),
+                        request: p.request.clone(),
+                        attestation: p.attestation.clone(),
+                        ip: p.ip.clone(),
+                        received_at: p.received_at,
+                        deadline: deadline_millis(p.deadline, now, now_ms),
+                        deny_token_hash: b64_encode(&p.deny_token_hash),
+                        delivered: p.delivered,
+                        outcome: p.outcome.borrow().clone(),
+                    })
+                    .collect();
+                requests.sort_by(|a, b| (a.received_at, &a.nonce).cmp(&(b.received_at, &b.nonce)));
+                let data = serde_json::to_vec(&MachineFile { machine, requests })
+                    .map_err(|e| BootError::Io(e.to_string()))?;
                 write_atomic(&path, &data).await
             }
             // (a removed machine must stay removed after a power cut)
@@ -394,11 +511,13 @@ impl BootRegistry {
         }
         inner.machines.remove(machine_id);
         inner.challenges.retain(|_, c| c.machine_id != machine_id);
+        let now = Instant::now();
         for pending in inner.requests.values_mut() {
             if pending.machine_id == machine_id && *pending.outcome.borrow() == Outcome::Pending {
                 pending.outcome.send_replace(Outcome::Denied {
                     reason: "the machine was removed".into(),
                 });
+                pending.deadline = now + ANSWERED_TTL;
             }
         }
         self.save(&inner, machine_id).await
@@ -565,7 +684,7 @@ impl BootRegistry {
                 ip,
                 received_at,
                 deadline: now + REQUEST_TTL,
-                deny_token,
+                deny_token_hash: Sha256::digest(deny_token).into(),
                 delivered: false,
                 outcome: watch::channel(Outcome::Pending).0,
             },
@@ -682,13 +801,14 @@ impl BootRegistry {
             .ok()
             .and_then(|t| t.try_into().ok())
             .ok_or(BootError::NotFound)?;
+        let token_hash: [u8; 32] = Sha256::digest(token).into();
         let now = Instant::now();
         let mut inner = self.inner.lock().await;
         let changed = inner.sweep(now);
         self.save_all(&inner, changed).await;
         let mut found = None;
         for (nonce, pending) in &inner.requests {
-            if bool::from(pending.deny_token.ct_eq(&token)) {
+            if bool::from(pending.deny_token_hash.ct_eq(&token_hash)) {
                 found = Some(nonce.clone());
             }
         }

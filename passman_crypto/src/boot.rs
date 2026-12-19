@@ -677,7 +677,7 @@ fn signed_request_bytes(
 }
 
 /// How a PCR compares with the closest approved set.
-#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PcrStatus {
     pub index: u8,
@@ -689,7 +689,7 @@ pub struct PcrStatus {
 }
 
 /// What a checked request shows about the machine.
-#[derive(Serialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Attestation {
     pub machine_id: String,

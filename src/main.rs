@@ -1975,6 +1975,118 @@ mod tests {
     }
 
     #[actix_web::test]
+    async fn boot_requests_survive_a_restart() {
+        use crate::boot::{BootRegistry, Outcome, REQUEST_TTL};
+        use passman_crypto::boot::sim;
+        let tmpdir = tempfile::tempdir().unwrap();
+        let file = tmpdir.path().join("machines/rm4a-wait.json");
+        let m = boot_machine("rm4a-wait");
+        /// A request from the machine: its nonce and deny token.
+        async fn ask(registry: &BootRegistry, m: &BootMachine) -> (String, String) {
+            let nonce = registry.challenge("rm4a-wait", None).await.unwrap();
+            let (_, request) = sim::request(
+                &m.tpm,
+                &m.dk,
+                "rm4a-wait",
+                &sharing::b64_decode_pub(&nonce).unwrap(),
+                &[0, 2, 4, 7, 11],
+                &[m.key_id],
+            )
+            .unwrap();
+            let notification = registry
+                .request(request, Some("192.0.2.9".into()))
+                .await
+                .unwrap();
+            (nonce, notification.deny_token)
+        }
+        let zero = std::time::Duration::ZERO;
+
+        let registry = BootRegistry::load(tmpdir.path()).await.unwrap();
+        registry.register("alice", m.policy.clone()).await.unwrap();
+        let (nonce, deny_token) = ask(&registry, &m).await;
+        drop(registry);
+
+        // still waiting after a restart, with (almost) all of its 72 hours
+        let registry = BootRegistry::load(tmpdir.path()).await.unwrap();
+        assert_eq!(
+            registry.result(&nonce, zero, None).await,
+            Some(Outcome::Pending)
+        );
+        let listed = registry.requests("alice").await;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].ip.as_deref(), Some("192.0.2.9"));
+        assert!(listed[0].expires_in_secs > REQUEST_TTL.as_secs() - 60);
+        assert!(listed[0].expires_in_secs <= REQUEST_TTL.as_secs());
+        // releases from before requests were kept can still read the file,
+        // which has the deny token's hash, not the token
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(!text.contains(&deny_token));
+        serde_json::from_str::<crate::boot::Machine>(&text).unwrap();
+
+        // the notification's deny token still works, and the answer is kept
+        registry.deny_with_token(&deny_token).await.unwrap();
+        drop(registry);
+        let registry = BootRegistry::load(tmpdir.path()).await.unwrap();
+        assert!(matches!(
+            registry.result(&nonce, zero, None).await,
+            Some(Outcome::Denied { .. })
+        ));
+
+        // deadlines are kept as wall-clock time: one that passed while the
+        // server was down expires; one too far ahead (a wrong clock) is cut
+        // to 72 hours
+        let set_deadline = |nonce: &str, deadline: u64| {
+            let mut doc: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+            for request in doc["requests"].as_array_mut().unwrap() {
+                if request["nonce"] == nonce {
+                    assert_eq!(request["outcome"], json!({"status": "pending"}));
+                    request["deadline"] = deadline.into();
+                }
+            }
+            std::fs::write(&file, serde_json::to_vec(&doc).unwrap()).unwrap();
+        };
+        let now_ms = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+        };
+        let (late, _) = ask(&registry, &m).await;
+        drop(registry);
+        set_deadline(&late, now_ms() - 1000);
+        let registry = BootRegistry::load(tmpdir.path()).await.unwrap();
+        assert_eq!(
+            registry.result(&late, zero, None).await,
+            Some(Outcome::Expired)
+        );
+        let (early, _) = ask(&registry, &m).await;
+        drop(registry);
+        set_deadline(&early, now_ms() + 10 * REQUEST_TTL.as_millis() as u64);
+        let registry = BootRegistry::load(tmpdir.path()).await.unwrap();
+        let listed = registry.requests("alice").await;
+        let early_info = listed.iter().find(|r| r.nonce == early).unwrap();
+        assert!(early_info.expires_in_secs <= REQUEST_TTL.as_secs());
+        assert_eq!(early_info.outcome, Outcome::Pending);
+
+        // a request that can't be read is dropped, not fatal
+        drop(registry);
+        let mut doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        doc["requests"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"nonce": "x"}));
+        std::fs::write(&file, serde_json::to_vec(&doc).unwrap()).unwrap();
+        let registry = BootRegistry::load(tmpdir.path()).await.unwrap();
+        assert_eq!(
+            registry.result(&early, zero, None).await,
+            Some(Outcome::Pending)
+        );
+        assert_eq!(registry.result("x", zero, None).await, None);
+    }
+
+    #[actix_web::test]
     async fn push_subscriptions_are_checked_and_per_account() {
         let tmpdir = tempfile::tempdir().unwrap();
         let mut config = test_config();
