@@ -10,7 +10,7 @@ log_format @@LOG_FORMAT@@ '$remote_addr [$time_local] "$request_method $uri $ser
 server {
     listen 443 ssl;
     http2 on;
-    server_name @@DOMAIN@@;
+    server_name @@DOMAIN@@;@@PROXY_PROTOCOL@@
 
     ssl_certificate @@CERTIFICATE@@;
     ssl_certificate_key @@CERTIFICATE_KEY@@;
@@ -22,9 +22,7 @@ server {
     add_header Strict-Transport-Security "max-age=31536000" always;
 
     access_log /var/log/nginx/@@UNIT@@.access.log @@LOG_FORMAT@@;
-    error_log /var/log/nginx/@@UNIT@@.error.log error;
-
-@@ALLOW@@
+    error_log /var/log/nginx/@@UNIT@@.error.log error;@@ALLOW@@
 
     # shared vault uploads can be large (the server sets the real limits)
     client_max_body_size 80m;

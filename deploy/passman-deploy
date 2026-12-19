@@ -122,9 +122,20 @@ CIDR = re.compile(r"^[0-9a-fA-F:.]+(/[0-9]{1,3})?$")
 def check_config(raw):
     if not isinstance(raw, dict) or not isinstance(raw.get("environments"), dict):
         raise Fail('the config needs "environments": {"production": …, "staging": …}')
-    unknown = set(raw) - {"environments"}
+    unknown = set(raw) - {"environments", "proxyProtocol"}
     if unknown:
         raise Fail(f"unknown config keys: {', '.join(sorted(unknown))}")
+    proxy = raw.get("proxyProtocol")
+    if proxy is not None:
+        if not isinstance(proxy, dict) or set(proxy) != {"port", "trustedProxies"}:
+            raise Fail('proxyProtocol needs "port" and "trustedProxies" (and nothing else)')
+        if not isinstance(proxy["port"], int) or not 1 <= proxy["port"] <= 65535 or proxy["port"] in (80, 443):
+            raise Fail("proxyProtocol.port must be a port number other than 80 and 443")
+        trusted = proxy["trustedProxies"]
+        if not isinstance(trusted, list) or not trusted or not all(
+            isinstance(a, str) and CIDR.match(a) for a in trusted
+        ):
+            raise Fail("proxyProtocol.trustedProxies must be a list of IP addresses or CIDR ranges")
     envs = {}
     for env in ENVS:
         given = raw["environments"].get(env)
@@ -165,8 +176,11 @@ def check_config(raw):
             isinstance(a, str) and CIDR.match(a) for a in c["allow"]
         ):
             raise Fail(f"{env}.allow must be a list of IP addresses or CIDR ranges")
+        c["proxyProtocol"] = proxy
         envs[env] = c
     a, b = envs["production"], envs["staging"]
+    if proxy is not None and proxy["port"] in (a["port"], b["port"]):
+        raise Fail("proxyProtocol.port is one of the services' ports")
     for key in ("unit", "user", "port", "domain", "nginxConf"):
         if a[key] == b[key]:
             raise Fail(f"production and staging need different {key}s")
@@ -386,9 +400,21 @@ def templates_dir():
 
 def unit_values(env, c, envs):
     other = envs["staging" if env == "production" else "production"]
-    allow = "".join(f"    allow {a};\n" for a in c["allow"])
-    if allow:
-        allow += "    deny all;\n"
+    # (both are put after a line of the template, and start a paragraph)
+    allow = ""
+    if c["allow"]:
+        allow = "\n\n" + "".join(f"    allow {a};\n" for a in c["allow"]) + "    deny all;"
+    proxy = ""
+    if c["proxyProtocol"]:
+        proxy = (
+            "\n\n    # A TCP relay in front (one that passes TLS through) connects here and\n"
+            "    # sends a PROXY protocol header first, with the client's address, which\n"
+            "    # is believed only from the relay (so rate limits and allow see the\n"
+            "    # client). Port 443 stays for direct use.\n"
+            f"    listen {c['proxyProtocol']['port']} ssl proxy_protocol;\n"
+            + "".join(f"    set_real_ip_from {a};\n" for a in c["proxyProtocol"]["trustedProxies"])
+            + "    real_ip_header proxy_protocol;"
+        )
     return {
         "ENV": env,
         "UNIT": c["unit"],
@@ -402,7 +428,8 @@ def unit_values(env, c, envs):
         "CERTIFICATE": c["certificate"],
         "CERTIFICATE_KEY": c["certificateKey"],
         "LOG_FORMAT": c["unit"].replace("-", "_"),
-        "ALLOW": allow.rstrip("\n"),
+        "ALLOW": allow,
+        "PROXY_PROTOCOL": proxy,
         "SBIN": SBIN_LINK,
     }
 

@@ -38,7 +38,9 @@ A data directory holds `config.json`, `policies.json` and `server_data/`.
   default for every host); only static files
   compressed (not API responses, against BREACH). The server listens on
   127.0.0.1 only and takes the client's address from `X-Real-IP` for rate
-  limiting.
+  limiting. Behind a TCP relay that passes TLS through (see `proxyProtocol`
+  below), nginx takes the client's address from the relay's PROXY protocol
+  header, believed only from the relay's own addresses.
 - **No secrets in logs.** Credentials only travel in headers and bodies.
   nginx's access log leaves out query strings (which hold usernames; nginx's
   error log, which only gets errors such as the server not answering, does
@@ -55,11 +57,12 @@ A data directory holds `config.json`, `policies.json` and `server_data/`.
 
 ## First time
 
-1. DNS records for both domains, pointing at the host (A records: the nginx
-   servers listen on IPv4 only, so an AAAA record would send IPv6 clients
-   to whatever else the host serves there), and certificates that
-   cover them (a wildcard certificate covers one level: `*.example.com`
-   covers `pm.example.com`, not `pm.staging.example.com`). With certbot and
+1. DNS records for both domains, pointing at the host or at a relay in
+   front of it (the nginx servers here listen on IPv4 only, so point AAAA
+   records only at a relay that takes IPv6), and certificates that cover
+   them. A wildcard certificate covers one level: `*.example.com` covers
+   `pm.example.com` and `pm-staging.example.com`, not
+   `pm.staging.example.com`, which needs its own. With certbot and
    Cloudflare DNS, for example:
 
    ```sh
@@ -79,6 +82,25 @@ A data directory holds `config.json`, `policies.json` and `server_data/`.
    push services are given; `""` turns notifications off), `allow` (IP
    ranges allowed in nginx; everyone if empty), `nginxConf`,
    `keepDataVersions`, `keepBackups`.
+
+   If the domains point at a relay that passes TLS through to this host
+   (nginx's `stream` with `ssl_preread`, HAProxy in TCP mode), every client
+   would look like the relay, sharing one rate limit. Have the relay send a
+   PROXY protocol header to a port of its own here, and add (at the top
+   level, next to `environments`):
+
+   ```json
+   "proxyProtocol": { "port": 9443, "trustedProxies": ["100.64.0.7"] }
+   ```
+
+   Both environments then also listen on that port, where a PROXY header is
+   required, and take the client's address from it when the connection
+   comes from one of `trustedProxies` (the relay's addresses as this host
+   sees them). Port 443 keeps working without one, for reaching the host
+   directly. For nginx as the relay: `proxy_pass <this host>:9443;` and
+   `proxy_protocol on;` in the `stream` server that receives the client's
+   connection (a relay hop after that one would only pass on its own
+   address).
 
 3. Build a release, then install from it and deploy it to staging:
 
