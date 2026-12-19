@@ -1,0 +1,23 @@
+[Unit]
+Description=Upload an encrypted Passman backup
+
+[Service]
+ExecStart=/usr/bin/python3 -I @@TOOL@@/onedrive.py
+StandardInput=socket
+StandardOutput=socket
+DynamicUser=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryMax=256M
+RuntimeMaxSec=2h

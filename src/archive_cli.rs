@@ -1,6 +1,6 @@
 //! Local helper invoked by passman-deploy. No private recovery key is
 //! supplied to a deployment process. Input is the compressed tar stream.
-use crate::routes::infrastructure::config;
+use crate::routes::infrastructure::{Config, config};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use passman_crypto::{
@@ -17,7 +17,7 @@ struct Binding {
     environment: String,
 }
 
-fn load(data: &Path, env: &str) -> Result<Option<(Vec<u8>, [u8; 32])>> {
+fn load(data: &Path, env: &str) -> Result<Option<(Config, [u8; 32])>> {
     let root = data.join("server_data");
     let path = root.join(".infrastructure");
     let binding: Binding = serde_json::from_slice(&fs::read(path)?)?;
@@ -65,10 +65,7 @@ fn load(data: &Path, env: &str) -> Result<Option<(Vec<u8>, [u8; 32])>> {
     if settings.recipient.is_empty() {
         return Ok(None);
     }
-    Ok(Some((
-        URL_SAFE_NO_PAD.decode(settings.recipient)?,
-        binding.signer,
-    )))
+    Ok(Some((settings, binding.signer)))
 }
 
 pub fn run(args: &[String]) -> Result<()> {
@@ -85,9 +82,20 @@ pub fn run(args: &[String]) -> Result<()> {
         println!("{}", if keys.is_some() { "encrypted" } else { "local" });
         return Ok(());
     }
-    let (recipient, signer) = keys.context("no active backup recipient")?;
+    let (settings, signer) = keys.context("no active backup recipient")?;
     match args[0].as_str() {
-        "seal" => archive::seal(io::stdin().lock(), io::stdout().lock(), &recipient, &signer),
+        "upload" => {
+            if settings.upload {
+                println!("{}", serde_json::to_string(&settings)?);
+            }
+            Ok(())
+        }
+        "seal" => archive::seal(
+            io::stdin().lock(),
+            io::stdout().lock(),
+            &URL_SAFE_NO_PAD.decode(settings.recipient)?,
+            &signer,
+        ),
         "verify" => {
             let len = args.get(3).context("missing archive size")?.parse()?;
             archive::verify(io::stdin().lock(), len, &sharing::identity_bundle(&signer)?)

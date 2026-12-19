@@ -1,6 +1,7 @@
 import { archive_open } from "passman_crypto";
 import { download } from "./dialog";
-import { fromBase64Url } from "./passman_crypto_glue";
+import { callNative, nativeBridge } from "./nativeApp";
+import { fromBase64Url, toBase64Url } from "./passman_crypto_glue";
 import type { Infrastructure } from "./sharingCrypto";
 import { renderPassTable } from "./PassTable";
 import { readImportFile, type ImportSource } from "./vaultTransfer";
@@ -121,7 +122,16 @@ export function initOfflineBackup() {
                   bytes,
                   fromBase64Url(ring.signer),
                 );
-                download("passman-restored.tar.zst", new Uint8Array(plain));
+                if (nativeBridge()) {
+                  if (plain.length > 16 * 1024 * 1024)
+                    throw new Error("Use desktop recovery for large files.");
+                  await callNative("saveFile", {
+                    name: "passman-restored.tar.zst",
+                    type: "application/octet-stream",
+                    binary: toBase64Url(plain),
+                  });
+                } else
+                  download("passman-restored.tar.zst", new Uint8Array(plain));
                 status.textContent =
                   "Archive signature and encryption verified. Check the restored environment and date.";
                 return;
@@ -149,6 +159,10 @@ export function initOfflineBackup() {
         const title = document.createElement("h3");
         title.textContent = name;
         display.append(title);
+        const infra = (vault as { infrastructure?: Infrastructure })
+          .infrastructure;
+        if (infra?.recovery?.readerSecret && nativeBridge())
+          display.append(cloudReader(infra));
         for (const table of vault.tables) {
           const card = document.createElement("div");
           renderPassTable(table, card, {
@@ -176,4 +190,62 @@ export function initOfflineBackup() {
       password.select();
     }
   };
+}
+
+function cloudReader(infra: Infrastructure) {
+  const panel = document.createElement("div");
+  const list = document.createElement("button");
+  list.type = "button";
+  list.textContent = "List encrypted OneDrive backups";
+  const note = document.createElement("p");
+  note.textContent =
+    "Uses your saved reader credential. After saving, reopen your personal copy and select the downloaded archive to verify it.";
+  const { cloud, tenant, drive, folder } = infra.service;
+  const params = {
+    cloud,
+    tenant,
+    drive,
+    folder,
+    readerId: infra.recovery.readerId,
+    readerSecret: infra.recovery.readerSecret,
+  };
+  panel.append(note, list);
+  list.onclick = async () => {
+    list.disabled = true;
+    try {
+      const items = await callNative<
+        { id: string; createdDateTime: string; size: number }[]
+      >("listBackups", params);
+      if (!panel.isConnected) return;
+      if (!items.length) note.textContent = "No deployment archives found.";
+      for (const item of items.sort((a, b) =>
+        b.createdDateTime.localeCompare(a.createdDateTime),
+      )) {
+        const save = document.createElement("button");
+        save.type = "button";
+        save.textContent =
+          "Save " +
+          new Date(item.createdDateTime).toLocaleString() +
+          " · " +
+          item.size +
+          " bytes";
+        save.onclick = async () => {
+          try {
+            await callNative("downloadBackup", {
+              ...params,
+              item: item.id,
+              size: item.size,
+            });
+          } catch (e) {
+            note.textContent = String(e);
+          }
+        };
+        panel.append(save);
+      }
+    } catch (e) {
+      note.textContent = String(e);
+      list.disabled = false;
+    }
+  };
+  return panel;
 }

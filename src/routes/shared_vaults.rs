@@ -36,6 +36,7 @@ use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, OwnedSemaphorePer
 
 pub fn configure(cfg: &mut web::ServiceConfig) {
     cfg.service(super::infrastructure::status)
+        .service(super::infrastructure::backup_status)
         .service(get_identity)
         .service(put_identity)
         .service(list)

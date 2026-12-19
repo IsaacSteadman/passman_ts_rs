@@ -121,6 +121,19 @@ self.addEventListener("push", (event) => {
       }
       const opened = await openPushMessage(message);
       const notification = opened?.notification;
+      if (
+        notification &&
+        typeof notification === "object" &&
+        "type" in notification &&
+        notification.type === "backup-failed"
+      ) {
+        await self.registration.showNotification("Passman backup failed", {
+          body: "Open the infrastructure vault to check backup status.",
+          tag: "passman-backup",
+          data: { type: "backup-failed" },
+        });
+        return;
+      }
       if (isBootNotification(notification)) {
         const pcrs = notification.matchedSet
           ? `PCRs match "${notification.matchedSet}"`
@@ -164,6 +177,11 @@ self.addEventListener("push", (event) => {
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
   const data: unknown = event.notification.data;
+  const failure =
+    !!data &&
+    typeof data === "object" &&
+    "type" in data &&
+    data.type === "backup-failed";
   if (event.action === "deny" && isBootNotification(data)) {
     event.waitUntil(
       (async () => {
@@ -198,9 +216,9 @@ self.addEventListener("notificationclick", (event) => {
       );
       if (open) {
         await open.focus();
-        open.postMessage({ type: "boot-request" });
+        if (!failure) open.postMessage({ type: "boot-request" });
       } else {
-        await self.clients.openWindow("/#boot");
+        await self.clients.openWindow(failure ? "/" : "/#boot");
       }
     })(),
   );

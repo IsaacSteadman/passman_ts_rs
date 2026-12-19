@@ -79,6 +79,7 @@ export interface VerifiedRecord {
  *  history can be kept without their tables). */
 export interface ServiceConfig {
   recipient: string;
+  upload?: boolean;
   intervalHours: number;
   cloud: "commercial" | "gcc-high" | "dod" | "china";
   tenant: string;

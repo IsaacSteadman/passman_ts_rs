@@ -137,8 +137,33 @@ class Bridge(private val host: PageHost) : WebViewCompat.WebMessageListener {
                 reply.ok()
             }
 
+            "listBackups" -> inBackground(reply) {
+                try { OneDriveReader(params).list() }
+                catch (_: Exception) { error("OneDrive listing failed. Check the reader credential and folder access.") }
+            }
+
+            "downloadBackup" -> {
+                val intent = Intent(Intent.ACTION_CREATE_DOCUMENT)
+                    .addCategory(Intent.CATEGORY_OPENABLE)
+                    .setType("application/octet-stream")
+                    .putExtra(Intent.EXTRA_TITLE, "deployment.pmbackup")
+                host.startForResult(intent) { _, data ->
+                    val uri = data?.data
+                    if (uri == null) reply.error("cancelled", "cancelled")
+                    else inBackground(reply) {
+                        try {
+                            host.contentResolver.openOutputStream(uri, "wt")!!.use {
+                                OneDriveReader(params).download(it)
+                            }
+                        } catch (_: Exception) { error("OneDrive download failed. Discard any partial file.") }
+                        null
+                    }
+                }
+            }
+
             "saveFile" -> {
-                val text = params.getString("text")
+                val bytes = if (params.has("binary")) params.getString("binary").fromBase64Url()
+                    else params.getString("text").toByteArray()
                 val intent = Intent(Intent.ACTION_CREATE_DOCUMENT)
                     .addCategory(Intent.CATEGORY_OPENABLE)
                     .setType(params.getString("type"))
@@ -150,7 +175,7 @@ class Bridge(private val host: PageHost) : WebViewCompat.WebMessageListener {
                         return@startForResult
                     }
                     inBackground(reply) {
-                        host.contentResolver.openOutputStream(uri, "wt")!!.use { it.write(text.toByteArray()) }
+                        host.contentResolver.openOutputStream(uri, "wt")!!.use { it.write(bytes) }
                         null
                     }
                 }

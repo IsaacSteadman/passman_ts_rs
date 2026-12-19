@@ -70,7 +70,7 @@ pub async fn start(app: web::Data<AppState>, base: PathBuf, state: PathBuf) -> a
         _ => {}
     }
     let listener = UnixListener::bind(socket)?;
-    tokio::spawn(async move {
+    actix_web::rt::spawn(async move {
         loop {
             let (mut client, _) = match listener.accept().await {
                 Ok(c) => c,
@@ -85,6 +85,17 @@ pub async fn start(app: web::Data<AppState>, base: PathBuf, state: PathBuf) -> a
                 timeout(Duration::from_secs(5), client.read_exact(&mut request)).await,
                 Ok(Ok(_))
             ) {
+                continue;
+            }
+            if &request == b"PM03" {
+                if let Ok(Ok(code)) = timeout(Duration::from_secs(5), client.read_u8()).await {
+                    match crate::routes::infrastructure::report(&app, &state, code).await {
+                        Ok(()) => {
+                            let _ = client.write_all(b"OK").await;
+                        }
+                        Err(e) => eprintln!("backup status: {e}"),
+                    }
+                }
                 continue;
             }
             if &request == b"PM00" {

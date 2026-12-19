@@ -59,6 +59,8 @@ BACKUPS = Path("/var/backups/passman-ts-rs")
 SYSTEMD_DIR = Path("/etc/systemd/system")
 SYSUSERS_FILE = Path("/etc/sysusers.d/passman-ts-rs.conf")
 BACKUP_UNIT = "passman-ts-rs-backup"
+UPLOAD_UNIT = "passman-ts-rs-upload"
+UPLOAD_SOCKET = "/run/passman-ts-rs-upload.sock"
 ENVS = ("production", "staging")
 HEALTH_SECS = 30
 
@@ -666,7 +668,12 @@ def install_units(envs):
             render(t / f"{BACKUP_UNIT}.{suffix}.in", values),
             0o644,
         )
+    for suffix in (".socket", "@.service"):
+        filename = UPLOAD_UNIT + suffix
+        write_file(SYSTEMD_DIR / filename,
+                   render(t / (filename + ".in"), {"TOOL": SBIN_LINK.resolve().parent}), 0o644)
     run("systemctl", "daemon-reload")
+    run("systemctl", "enable", "--now", UPLOAD_UNIT + ".socket", capture=True)
     # services are enabled once something is deployed on them
     run("systemctl", "enable", "--now", f"{BACKUP_UNIT}.timer", capture=True)
 
@@ -829,7 +836,7 @@ def add_release(bundle):
 def tool_files(directory):
     """passman-deploy and its templates in `directory`, for comparing."""
     directory = Path(directory)
-    files = {"passman-deploy": directory / "passman-deploy"}
+    files = {name: directory / name for name in ("passman-deploy", "onedrive.py")}
     templates = directory / "templates"
     if templates.is_dir():
         files |= {f"templates/{p.name}": p for p in templates.iterdir()}
@@ -888,7 +895,10 @@ def activate(env, envs, state, release, action, source=None, prepared=None, emer
     def protect_previous(stopped):
         try:
             if stopped:
-                archive_data(env, c, state_dir(c) / "versions" / old_data)
+                data = state_dir(c) / "versions" / old_data
+                if infrastructure_binding(data, env):
+                    raise Fail("enrolled deployment lacks a live backup socket")
+                archive_data(env, c, data)
             else:
                 backup(env, c)
         except Exception as e:
@@ -987,7 +997,7 @@ def install_tool(here):
     make_dir(LIB, 0o755)
     tmp = LIB / f".{name}.tmp"
     try:
-        copy_tree(here, tmp, only={"passman-deploy", "templates", "README.md"})
+        copy_tree(here, tmp, only={"passman-deploy", "templates", "README.md", "onedrive.py"})
         put_in_place(tmp, LIB / name)
     finally:
         remove(tmp)
@@ -1023,7 +1033,8 @@ def cmd_install(args):
         # while this exists, other commands wait for an install to finish
         write_file(INSTALLING, "", 0o600)
         # everything install writes, to put back if it fails
-        files = {CONFIG_FILE, SYSUSERS_FILE,
+        files = {CONFIG_FILE, SYSUSERS_FILE, SYSTEMD_DIR / (UPLOAD_UNIT + ".socket"),
+                 SYSTEMD_DIR / (UPLOAD_UNIT + "@.service"),
                  SYSTEMD_DIR / f"{BACKUP_UNIT}.service", SYSTEMD_DIR / f"{BACKUP_UNIT}.timer"}
         for cs in filter(None, (old_envs, envs)):
             for c in cs.values():
@@ -1075,6 +1086,8 @@ def cmd_install(args):
                     remove(SBIN_LINK)
                 else:
                     point(SBIN_LINK, old_tool)
+                if saved[SYSTEMD_DIR / (UPLOAD_UNIT + ".socket")] is None:
+                    run("systemctl", "disable", "--now", UPLOAD_UNIT + ".socket", check=False, capture=True)
                 if not had_timer:
                     run("systemctl", "disable", "--now", timer, check=False, capture=True)
                 for path, content in saved.items():
@@ -1273,7 +1286,67 @@ def control(c, command):
         yield client
 
 
+def report(c, code):
+    try:
+        with control(c, b"PM03" + bytes([code])) as client:
+            client.settimeout(10)
+            if client.recv(2, socket.MSG_WAITALL) != b"OK":
+                warn("backup status was not acknowledged")
+    except OSError:
+        warn("could not notify the service of backup status")
+
+
+def publish(env, c, archive, settings):
+    if not settings:
+        report(c, 6)
+        return
+    if archive.suffix != ".pmbackup":
+        raise Fail("only encrypted archives can be uploaded")
+    report(c, 2)
+    destination = hashlib.sha256(json.dumps([settings[k] for k in
+        ("cloud", "tenant", "drive", "folder")]).encode()).hexdigest()
+    index = archive.parent / (".staging-" + destination + ".json")
+    previous = json.loads(index.read_bytes()) if env == "staging" and index.exists() else []
+    job = dict(env=env, settings=settings, previous=previous, size=archive.stat().st_size)
+    with socket.socket(socket.AF_UNIX) as client, archive.open("rb") as data:
+        client.settimeout(7200)
+        client.connect(UPLOAD_SOCKET)
+        client.sendall(json.dumps(job).encode() + b"\n")
+        client.sendfile(data)
+        client.shutdown(socket.SHUT_WR)
+        with client.makefile("rb") as source:
+            while line := source.readline(1024 * 1024):
+                event = json.loads(line)
+                if event["state"] == "uploaded":
+                    report(c, 3)
+                elif event["state"] == "verified":
+                    if env == "staging":
+                        write_file(index, json.dumps(event["previous"]), 0o600)
+                    report(c, 4)
+                    if env == "staging" and len(event["previous"]) > 15:
+                        try:
+                            cleanup = json.loads(source.readline(1024 * 1024))
+                            if cleanup["state"] != "retention" or len(cleanup["previous"]) > 15:
+                                warn("staging retention incomplete; retrying after next verified backup")
+                            else:
+                                write_file(index, json.dumps(cleanup["previous"]), 0o600)
+                        except (OSError, ValueError, KeyError):
+                            warn("could not confirm staging retention; keeping verified index")
+                    return
+                else:
+                    break
+    raise Fail("OneDrive upload, readback or retention failed")
+
+
 def backup(env, c, scheduled=False):
+    try:
+        return perform_backup(env, c, scheduled)
+    except Exception:
+        report(c, 5)
+        raise
+
+
+def perform_backup(env, c, scheduled=False):
     if not live(env, c)[0]:
         return "nothing deployed"
     data = live_data(env, c)
@@ -1297,10 +1370,20 @@ def backup(env, c, scheduled=False):
         return "unchanged"
     check_space(state_dir(c), size_of(data))
     started = time.time()
+    report(c, 1)
+    settings = None
     with control(c, b"PM01") as client:
         if client.recv(2, socket.MSG_WAITALL) != b"OK":
             raise Fail("the service could not capture a consistent snapshot")
-        archive = archive_data(env, c, state_dir(c) / "capture.tmp", token)
+        snapshot = state_dir(c) / "capture.tmp"
+        archive = archive_data(env, c, snapshot, token)
+        if archive.suffix == ".pmbackup":
+            helper = live_link(env) / "release/bin/passman_ts_rs"
+            # Keep stdout (the signed writer configuration) out of errors.
+            raw = subprocess.check_output([helper, "--archive", "upload", snapshot, env], timeout=30, **helper_options(c))
+            if raw.strip():
+                settings = json.loads(raw)
+    publish(env, c, archive, settings)
     write_file(tracker, json.dumps(dict(time=started, generation=token, archive=archive.name)), 0o600)
     return archive
 

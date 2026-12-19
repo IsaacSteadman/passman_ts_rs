@@ -38,7 +38,7 @@ rm -rf "$out"
 mkdir -p "$out/bin" "$out/deploy"
 cp target/release/passman_ts_rs "$out/bin/"
 cp -r dist "$out/dist"
-cp deploy/passman-deploy deploy/README.md deploy/deploy.example.json "$out/deploy/"
+cp deploy/passman-deploy deploy/onedrive.py deploy/README.md deploy/deploy.example.json "$out/deploy/"
 cp -r deploy/templates "$out/deploy/templates"
 {
   echo "commit=$commit"

@@ -189,7 +189,7 @@ Configuration history holds up to 20 changes in the current membership
 epoch and starts over on a membership change. Deleting values or history
 does not remove copies from older backups or other devices.
 
-Cloud uploads are not enabled yet. Protect local
+Cloud uploads are opt-in after key activation. Protect local
 deployment archives as carefully as the live data directory. Restoring an
 archive carrying an infrastructure binding into another environment is refused.
 
@@ -291,3 +291,36 @@ the infrastructure vault and verify a full personal recovery copy again
 before resuming encrypted backups. The helper checks the retained signed
 membership chain from its oldest retained record. As with shared vaults,
 the host's copy of that first record is a trust boundary.
+
+## Optional OneDrive for Business
+
+Install the updated deploy tool and units. In the app, follow the Microsoft
+cloud setup guide. Use separate folders and application grants for staging
+and production. Each environment needs its own uploader and reader.
+A write grant allows listing, replacement and deletion. Keep independent
+offline copies. Save the destination and credentials, verify a fresh personal
+copy, then enable uploads. Repeat verification when the recovery settings
+change. The reader is only used by the unlocked Android app.
+
+Run `sudo passman-deploy backup staging` and check the infrastructure vault.
+The local job passes only the encrypted file and writer configuration to
+a temporary, unprivileged upload service through a root-only Unix socket.
+Uploaded means Graph accepted the file. Integrity verified means a full
+download matched the SHA-256 of the encrypted bytes. Verify recoverability
+separately by opening a copy offline. A failed job leaves the previous
+generation unchanged for retry. Members with push enabled receive an alert
+on the first failure until success. A stopped host cannot send these alerts.
+Monitor the systemd timer independently.
+
+Production uploads are never automatically pruned. Staging tracks the last
+15 verified uploads per destination and deletes older tracked items only
+with matching ETags. Losing the local index or interrupting an upload can
+leave extra objects. Local archive rotation is separate. The Android offline
+dialog can list and save encrypted OneDrive copies using the reader app.
+Reopen the personal copy with the downloaded archive to verify it.
+
+With OneDrive enabled, production promotion requires successful readback
+as well as a local archive. Use the emergency override only after assessing
+the local copy. Before rolling back to a release that predates OneDrive
+support, disable uploads and save the settings first. A staging object
+modified after verification is left alone and removed from tracking.

@@ -17,8 +17,47 @@ export function infrastructureSettings(
   form.method = "dialog";
   const hint = document.createElement("p");
   hint.textContent =
-    "Deployment infrastructure · All members can read recovery secrets. Service settings are signed but readable on the server. Cloud uploads are not enabled yet.";
+    "Deployment infrastructure · All members can read recovery secrets. Service settings are signed but readable on the server. The uploader can modify or delete files in its assigned folder. Keep independent offline copies.";
   form.append(hint);
+  const progress = document.createElement("p");
+  const refresh = document.createElement("button");
+  refresh.type = "button";
+  refresh.textContent = "Refresh backup status";
+  async function check() {
+    try {
+      const { state, updated, verified, failedSince } = await (
+        await vault.client.ok("GET", "/infrastructure/backup-status")
+      ).json();
+      const date = (s: number) => new Date(s * 1000).toLocaleString();
+      progress.textContent =
+        (state
+          ? "Latest backup · " + state + " · " + date(updated)
+          : "No backup recorded.") +
+        (verified ? " · Last verified upload " + date(verified) : "") +
+        (failedSince ? " · Failing since " + date(failedSince) : "");
+      if (
+        ["collecting", "uploading", "uploaded"].includes(state) &&
+        Date.now() / 1000 - updated > 7200
+      ) {
+        progress.textContent +=
+          " · Stale status. Check the host and backup timer.";
+        return;
+      }
+      if (
+        state &&
+        ["collecting", "uploading", "uploaded"].includes(state) &&
+        progress.isConnected
+      )
+        window.setTimeout(() => {
+          if (progress.isConnected) void check();
+        }, 5000);
+    } catch {
+      progress.textContent = "Backup status unavailable.";
+    }
+  }
+  refresh.onclick = () => void check();
+  form.append(progress, refresh);
+  void check();
   form.append(recoveryControls(vault, current));
   const draft = structuredClone(current);
   const moderator = vault.canManage() && vault.canWrite();
@@ -29,6 +68,11 @@ export function infrastructureSettings(
     input.disabled = !moderator;
     form.append(label);
   };
+  const enabled = document.createElement("input");
+  enabled.type = "checkbox";
+  enabled.checked = current.service.upload ?? false;
+  row("Upload encrypted deployment backups to OneDrive", enabled);
+  enabled.disabled = !moderator || !current.service.recipient;
   const interval = document.createElement("input");
   interval.type = "number";
   interval.min = "1";
@@ -80,6 +124,24 @@ export function infrastructureSettings(
           "Settings or permissions changed. Reopen the vault to review them before saving.";
         return;
       }
+      if (enabled.checked) draft.service.upload = true;
+      else delete draft.service.upload;
+      if (
+        enabled.checked &&
+        [
+          draft.service.tenant,
+          draft.service.drive,
+          draft.service.folder,
+          draft.service.writerId,
+          draft.service.writerSecret,
+          draft.recovery.readerId,
+          draft.recovery.readerSecret,
+        ].some((x) => !x.trim())
+      ) {
+        hint.textContent =
+          "Complete the destination and both credentials before enabling uploads.";
+        return;
+      }
       draft.service.intervalHours = Number(interval.value);
       draft.service.cloud = cloud.value as typeof draft.service.cloud;
       if (valuesEqual(current, draft)) return;
@@ -128,7 +190,8 @@ function recoveryControls(vault: SharedVault, current: Infrastructure) {
   const status = document.createElement("p");
   const ring = current.keyring;
   if (!ring) {
-    status.textContent = "This preview vault needs new infrastructure enrollment before backups can be encrypted.";
+    status.textContent =
+      "This preview vault needs new infrastructure enrollment before backups can be encrypted.";
     controls.append(status);
     return controls;
   }
