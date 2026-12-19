@@ -16,7 +16,8 @@ import {
 } from "./PassTable";
 import { validateMachines, prepareForVault } from "./vaultTransfer";
 import { renderHistoryList } from "./historyList";
-import { historyKey, withoutEntries } from "./merge";
+import { historyKey, valuesEqual, withoutEntries } from "./merge";
+import { infrastructureSettings } from "./infrastructure";
 import {
   OfflineError,
   ServerError,
@@ -126,6 +127,59 @@ export function initSharedVaultsPanel(
     cacheAccount: deps.cacheAccount,
   });
   const cards = new Map<string, VaultCard>();
+  const enrollment = el("form", "pm-device-subsection");
+  enrollment.method = "dialog";
+  enrollment.hidden = true;
+  const secret = el("input");
+  secret.type = "password";
+  secret.autocomplete = "off";
+  secret.required = true;
+  secret.placeholder = "One-time enrollment secret";
+  const enroll = button("Enroll infrastructure");
+  enroll.type = "submit";
+  enrollment.append(
+    el(
+      "p",
+      "pm-field-hint",
+      "Create this deployment’s infrastructure vault. Use the secret from passman-deploy enroll-infrastructure.",
+    ),
+    secret,
+    enroll,
+  );
+  panel.prepend(enrollment);
+  let poll: number | undefined;
+  async function checkEnrollment() {
+    try {
+      const response = await client.ok("GET", "/infrastructure/enrollment");
+      const { pending } = await response.json();
+      enrollment.hidden = !pending || !deps.getSession();
+      if (enrollment.hidden) secret.value = "";
+    } catch {
+      enrollment.hidden = true;
+    }
+  }
+  enrollment.onsubmit = async (event) => {
+    event.preventDefault();
+    const token = secret.value.trim();
+    secret.value = "";
+    enroll.disabled = true;
+    try {
+      const issue = await ensureIdentity();
+      if (issue) throw new Error(issue);
+      renderIdentity();
+      const vault = await SharedVault.create(client, "Infrastructure", token);
+      enrollment.hidden = true;
+      if (!(await accept(vault)))
+        throw new Error("Enrollment saved. Sign in again to accept the vault.");
+      addCard(vault, true);
+      await refresh();
+    } catch (e) {
+      status.textContent = errorMessage(e);
+    } finally {
+      enroll.disabled = false;
+      void checkEnrollment();
+    }
+  };
   /** The user's own fingerprint, by identity secret. */
   let ownFingerprint: { secret: string; fingerprint: string } | null = null;
 
@@ -434,6 +488,8 @@ export function initSharedVaultsPanel(
     private readonly tablesDiv = el("div", "pm-shared-tables");
     private readonly historyDetails = el("details", "pm-history-details");
     private readonly membersDiv = el("div", "pm-device-subsection");
+    private readonly infra = el("div");
+    private lastInfra?: object;
     private readonly settingsDiv = el("div", "pm-device-subsection");
     private readonly actionsDiv = el("div", "pm-device-actions");
     /** What the tables were last drawn from, so they're only redrawn (which
@@ -453,6 +509,7 @@ export function initSharedVaultsPanel(
       body.append(
         this.statusLine,
         this.noticeDiv,
+        this.infra,
         this.tablesDiv,
         this.historyDetails,
         this.settingsDiv,
@@ -474,6 +531,18 @@ export function initSharedVaultsPanel(
       if (vault.pending) {
         this.renderInvitation();
         return;
+      }
+      const config = vault.data.infrastructure;
+      const view = config && {
+        config,
+        write: vault.canWrite(),
+        manage: vault.canManage(),
+      };
+      if (!valuesEqual(view, this.lastInfra) || vault.removed) {
+        this.lastInfra = view;
+        this.infra.replaceChildren();
+        if (config && !vault.removed)
+          this.infra.append(infrastructureSettings(vault, config));
       }
       this.historyDetails.hidden = false;
       this.settingsDiv.hidden = false;
@@ -534,6 +603,8 @@ export function initSharedVaultsPanel(
       this.noticeDiv.replaceChildren();
       this.tablesDiv.replaceChildren();
       this.drawn = null;
+      this.infra.replaceChildren();
+      this.lastInfra = undefined;
       this.historyDetails.hidden = true;
       this.settingsDiv.hidden = true;
       this.renderMembers();
@@ -1049,8 +1120,15 @@ export function initSharedVaultsPanel(
         this.render();
         return;
       }
+      const infra = this.vault.data.infrastructure;
+      if (infra && draft.some((m) => m.manage && !m.write)) {
+        this.vault.status = "Infrastructure managers also need edit permission.";
+        this.render();
+        return;
+      }
       const plan = this.vault.planMemberChange();
       const lost = [];
+      if (infra?.changes.length) lost.push("configuration history");
       if (plan.droppedRecords > 0)
         lost.push(
           `its oldest member list change (it keeps the last ${this.vault.info?.maxRecords})`,
@@ -1091,7 +1169,7 @@ export function initSharedVaultsPanel(
         }
       });
       this.actionsDiv.append(leave);
-      if (vault.canManage()) {
+      if (vault.canManage() && !vault.data.infrastructure) {
         const del = button(
           "Delete shared vault",
           "pm-btn pm-btn-ghost pm-danger-text",
@@ -1159,6 +1237,9 @@ export function initSharedVaultsPanel(
       await vault.save();
     },
     show(): void {
+      window.clearInterval(poll);
+      void checkEnrollment();
+      poll = window.setInterval(() => void checkEnrollment(), 60000);
       renderIdentity();
       if (deps.getSharing() == null) {
         renderEmpty();
@@ -1179,6 +1260,9 @@ export function initSharedVaultsPanel(
     },
 
     clear(): void {
+      window.clearInterval(poll);
+      enrollment.hidden = true;
+      secret.value = "";
       client.reset();
       cards.clear();
       ownFingerprint = null;

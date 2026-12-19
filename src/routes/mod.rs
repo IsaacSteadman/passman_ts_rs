@@ -2,6 +2,7 @@ pub mod base;
 pub mod boot;
 pub mod frontend;
 pub mod get_pass_table;
+pub mod infrastructure;
 pub mod post_pass_table;
 pub mod push;
 pub mod put_pass_table;

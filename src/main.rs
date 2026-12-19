@@ -94,6 +94,19 @@ async fn main() -> anyhow::Result<()> {
             .or_else(|_| std::env::var("CARGO_MANIFEST_DIR"))
             .map_err(|_| anyhow::anyhow!("set PASSMAN_DATA_DIR to the server's data directory"))?,
     );
+    if let Ok(environment) = std::env::var("PASSMAN_ENVIRONMENT") {
+        match tokio::fs::read(base_dir.join("server_data/.infrastructure")).await {
+            Ok(bytes) => {
+                let binding: serde_json::Value = serde_json::from_slice(&bytes)?;
+                anyhow::ensure!(
+                    binding["environment"] == environment,
+                    "infrastructure belongs to another environment"
+                );
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
     let config_filename = base_dir.join("config.json");
     let config: crate::config::ServerConfig =
         match serde_json::from_slice(&match tokio::fs::read(&config_filename).await {

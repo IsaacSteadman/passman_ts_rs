@@ -148,7 +148,13 @@ export function initImportExportPanel(
       snapshot.vault = { ...vault, history: [] };
       snapshot.shared = snapshot.shared?.map((item) => ({
         ...item,
-        vault: { ...item.vault, history: [] },
+        vault: {
+          ...item.vault,
+          history: [],
+          ...("infrastructure" in item.vault && item.vault.infrastructure
+            ? { infrastructure: { ...item.vault.infrastructure, changes: [] } }
+            : {}),
+        },
       }));
     }
     if (

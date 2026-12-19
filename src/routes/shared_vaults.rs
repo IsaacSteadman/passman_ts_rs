@@ -35,7 +35,8 @@ use std::{
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, OwnedSemaphorePermit};
 
 pub fn configure(cfg: &mut web::ServiceConfig) {
-    cfg.service(get_identity)
+    cfg.service(super::infrastructure::status)
+        .service(get_identity)
         .service(put_identity)
         .service(list)
         .service(create)
@@ -647,6 +648,12 @@ pub async fn create(
     }
     let shared = &app_state.shared_vaults;
     let id = record.vault_id.clone();
+    if let Err(e) =
+        super::infrastructure::authorize_create(&app_state, &req, &record, &version, version_wire)
+            .await
+    {
+        return e;
+    }
     let reservation = match shared.reserve_creation(&id, &params.username, slot.max_per_user) {
         Ok(o) => o,
         Err(ReserveError::Exists) => {
@@ -833,6 +840,12 @@ pub async fn post_record(
 
     let shared = &app_state.shared_vaults;
     let _identities = shared.identity_lock.lock().await;
+    if let Err(e) =
+        super::infrastructure::authorize_change(&app_state, &state, &record, &version, version_wire)
+            .await
+    {
+        return e;
+    }
     let prev = state.record.clone();
     if let Err(e) =
         check_members(&app_state, &record, record_wire.len(), Some(&prev), &limits).await
@@ -993,6 +1006,17 @@ pub async fn put_version(
         return e;
     }
     let shared = &app_state.shared_vaults;
+    if let Err(e) = super::infrastructure::authorize_change(
+        &app_state,
+        &state,
+        &state.record,
+        &version,
+        &body.data,
+    )
+    .await
+    {
+        return e;
+    }
     let etag = version_etag(&version);
     if let Err(e) = shared
         .save_version(&id, &mut state, version, &body.data)
@@ -1169,6 +1193,9 @@ pub async fn delete_vault(
         return forbidden("only a manager can delete this vault");
     }
     let shared = &app_state.shared_vaults;
+    if state.version.v == 2 {
+        return forbidden("the infrastructure vault cannot be deleted");
+    }
     let fingerprints = match shared.delete(&id, &mut state).await {
         Err(e) => return internal_error("delete a shared vault", e),
         Ok(o) => o,

@@ -12,6 +12,7 @@ behind nginx, each with its own system user and data directory. Run as root.
   passman-deploy backup [ENV...]           what the daily timer runs
   passman-deploy restore ENV ARCHIVE       run on the data in a backup
   passman-deploy seed-staging --yes        copy production's data to staging
+  passman-deploy enroll-infrastructure ENV issue a 15-minute enrollment secret
   passman-deploy show-password ENV         print the server access password
 
 BUNDLE is a directory made by scripts/release.sh. Every deploy stops the
@@ -26,6 +27,7 @@ finishes or undoes it. See deploy/README.md.
 import argparse
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -1180,6 +1182,27 @@ def cmd_backup(args):
             say(f"{env}: {made or 'no data yet'}")
 
 
+def infrastructure_binding(data, env):
+    path = data / "server_data" / ".infrastructure"
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise Fail("invalid infrastructure binding")
+        binding = json.loads(f.read(4096))
+    if binding.get("environment") != env:
+        raise Fail("infrastructure belongs to another environment")
+    if not re.fullmatch("[0-9a-f]{32}", binding["id"]):
+        raise Fail("invalid infrastructure binding")
+    return binding
+
+
+def enrolled(data, binding):
+    return (data / "server_data" / ".shared" / "vaults" / binding["id"]).exists()
+
+
 def cmd_restore(args):
     env = args.env
     archive = Path(args.archive).resolve()
@@ -1201,6 +1224,10 @@ def cmd_restore(args):
             # directory, links out of it and device files
             with tarfile.open(archive, "r:zst") as tar:
                 tar.extractall(tmp, filter="data")
+            binding = infrastructure_binding(tmp, env)
+            if binding and not enrolled(tmp, binding):
+                # A restore must never reactivate a single-use secret.
+                (tmp / "server_data" / ".infrastructure").unlink()
             for needed in ("config.json", "policies.json"):
                 if not (tmp / needed).is_file():
                     raise Fail(f"{archive} has no {needed}: it isn't a passman-deploy backup")
@@ -1241,8 +1268,13 @@ def cmd_seed_staging(args):
             with quiesced("production", prod, state) as source:
                 if source is None:
                     raise Fail("production has no data yet")
+                for data, env in ((source, "production"), (tmp, "staging")):
+                    binding = infrastructure_binding(data, env)
+                    if binding and (enrolled(data, binding) or binding["expires"] > time.time()):
+                        raise Fail(f"cannot seed with active {env} infrastructure or pending enrollment")
                 check_space(versions, size_of(source))
                 run("cp", "-a", "--reflink=auto", source, prod_copy)
+            (prod_copy / "server_data" / ".infrastructure").unlink(missing_ok=True)
             # staging keeps its own config, push key and subscriptions
             own_push = tmp / ".push-kept"
             if (tmp / "server_data" / ".push").exists():
@@ -1302,6 +1334,35 @@ def cmd_status(args):
     say(f"tool: {SBIN_LINK.resolve().parent if SBIN_LINK.exists() else 'not installed'}")
 
 
+def cmd_enroll_infrastructure(args):
+    with Lock():
+        c = load_config()[args.env]
+        data = live_data(args.env, c)
+        if data is None:
+            raise Fail("deploy this environment first")
+        root = data / "server_data"
+        path = root / ".infrastructure"
+        now = int(time.time())
+        previous = infrastructure_binding(data, args.env)
+        if previous:
+            vault_id = previous["id"]
+            if enrolled(data, previous):
+                raise Fail("infrastructure already enrolled")
+            if previous["expires"] > now:
+                raise Fail("an enrollment is already outstanding; wait until it expires")
+        else:
+            vault_id = secrets.token_hex(16)
+        secret = secrets.token_hex(32)
+        binding = dict(id=vault_id, environment=args.env, digest=list(hashlib.sha256(secret.encode()).digest()),
+                       expires=now + 900)
+        # A random temporary name avoids following service-owned temp links.
+        tmp = root / (".enroll-" + secrets.token_hex(16))
+        write_file(tmp, json.dumps(binding), 0o600, c["user"])
+        os.replace(tmp, path)
+        sync_dir(root)
+        print(f"{vault_id}.{secret}")
+
+
 def cmd_show_password(args):
     envs = load_config()
     data = live_data(args.env, envs[args.env])
@@ -1338,6 +1399,9 @@ def main():
     p = sub.add_parser("seed-staging")
     p.add_argument("--yes", action="store_true")
     p.set_defaults(func=cmd_seed_staging)
+    p = sub.add_parser("enroll-infrastructure")
+    p.add_argument("env", choices=ENVS)
+    p.set_defaults(func=cmd_enroll_infrastructure)
     p = sub.add_parser("show-password")
     p.add_argument("env", choices=ENVS)
     p.set_defaults(func=cmd_show_password)

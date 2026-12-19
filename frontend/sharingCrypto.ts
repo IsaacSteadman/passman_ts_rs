@@ -57,7 +57,7 @@ export interface RecordBody {
 }
 
 export interface VersionBody {
-  v: 1;
+  v: 1 | 2;
   vaultId: string;
   epoch: number;
   version: number;
@@ -77,7 +77,26 @@ export interface VerifiedRecord {
 /** What a shared vault holds: its tables and name (encrypted together) and
  *  the current epoch's history (encrypted separately, so past epochs'
  *  history can be kept without their tables). */
+export interface ServiceConfig {
+  intervalHours: number;
+  cloud: "commercial" | "gcc-high" | "dod" | "china";
+  tenant: string;
+  drive: string;
+  folder: string;
+  writerId: string;
+  writerSecret: string;
+}
+export interface Infrastructure {
+  service: ServiceConfig;
+  recovery: { readerId: string; readerSecret: string };
+  changes: {
+    time: string;
+    service: ServiceConfig;
+    recovery: Infrastructure["recovery"];
+  }[];
+}
 export interface SharedContent {
+  infrastructure?: Infrastructure;
   boot?: import("./PassTable").BootData;
   name: string;
   tables: PassTableData[];
@@ -288,6 +307,8 @@ export function newRecord(
 /** The JSON of a vault's tables, name and settings, as encrypted. */
 export function tablesPlaintext(content: SharedContent): string {
   return JSON.stringify({
+    recovery: content.infrastructure?.recovery,
+    changes: content.infrastructure?.changes,
     name: content.name,
     tables: content.tables,
     boot: content.boot,
@@ -304,6 +325,10 @@ export function ciphertextLen(plaintext: string): number {
  *  toward the vault's size limit. */
 export function contentLen(content: SharedContent): number {
   return (
+    (content.infrastructure
+      ? 8 +
+        encoder.encode(JSON.stringify(content.infrastructure.service)).length
+      : 0) +
     ciphertextLen(tablesPlaintext(content)) +
     ciphertextLen(JSON.stringify(content.history))
   );
@@ -315,7 +340,7 @@ export function sealVersion(
   keys: EpochKeys,
   content: SharedContent,
 ): Uint8Array {
-  const tables = encryptBlob(
+  const encryptedTables = encryptBlob(
     keys.tables,
     encoder.encode(tablesPlaintext(content)),
   );
@@ -323,8 +348,16 @@ export function sealVersion(
     keys.history,
     encoder.encode(JSON.stringify(content.history)),
   );
+  // The signed tables hash covers BOTH frames. Historical versions keep
+  // only that hash and encrypted history, never a plaintext credential.
+  const tables = content.infrastructure
+    ? encodeFrames([
+        encoder.encode(JSON.stringify(content.infrastructure.service)),
+        encryptedTables,
+      ])
+    : encryptedTables;
   const body: VersionBody = {
-    v: 1,
+    v: content.infrastructure ? 2 : 1,
     ...head,
     time: Date.now(),
     tablesHash: content_hash(tables),
@@ -360,8 +393,13 @@ export function decryptVersion(
   keys: EpochKeys,
 ): { body: VersionBody; content: SharedContent; tablesJson: string } {
   const [body, , tables, history] = decodeFrames(wire, 4);
-  const tablesJson = decoder.decode(decryptBlob(keys.tables, tables));
+  const header = JSON.parse(decoder.decode(body)) as VersionBody;
+  const [service, encrypted] =
+    header.v === 2 ? decodeFrames(tables, 2) : [null, tables];
+  const tablesJson = decoder.decode(decryptBlob(keys.tables, encrypted));
   const parsed = JSON.parse(tablesJson) as {
+    recovery: Infrastructure["recovery"];
+    changes: Infrastructure["changes"];
     name: string;
     tables: PassTableData[];
     boot?: SharedContent["boot"];
@@ -371,6 +409,13 @@ export function decryptVersion(
     body: JSON.parse(decoder.decode(body)) as VersionBody,
     tablesJson,
     content: {
+      infrastructure: service
+        ? {
+            service: JSON.parse(decoder.decode(service)),
+            recovery: parsed.recovery,
+            changes: parsed.changes,
+          }
+        : undefined,
       name: parsed.name,
       tables: parsed.tables,
       boot: parsed.boot,

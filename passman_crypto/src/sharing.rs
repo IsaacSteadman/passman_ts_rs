@@ -647,7 +647,7 @@ fn verify_version_frames(
 ) -> Result<VersionBody> {
     let body: VersionBody = serde_json::from_slice(body_bytes)?;
     ensure_canonical(&body, body_bytes)?;
-    anyhow::ensure!(body.v == 1, "unsupported version format");
+    anyhow::ensure!(matches!(body.v,1|2), "unsupported version format");
     anyhow::ensure!(body.vault_id == record.vault_id, "version of another vault");
     anyhow::ensure!(body.epoch == record.seq, "version of another epoch");
     let author = record

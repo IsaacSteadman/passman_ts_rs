@@ -152,13 +152,36 @@ journal). One `passman-deploy` runs at a time (the backup timer included).
 - `sudo passman-deploy seed-staging --yes`: gives staging a copy of
   production's accounts, vaults and policies (keeping staging's own config,
   server access password and push key), to try a release on real data.
-  Production is stopped for the few seconds the copy takes. Vaults are
-  encrypted in the browser, so the server never sees what's in them either
-  way.
+  Production is stopped for the few seconds the copy takes. This command
+  is disabled while either environment is enrolled or has a pending secret.
+  An unused secret stops blocking the command after 15 minutes.
 - `sudo passman-deploy backup [ENV…]`: archive now (what the timer runs).
 - `sudo passman-deploy restore ENV ARCHIVE`: runs `ENV` (on its current
   release) with the data from a backup archive. The data before is kept
   (`rollback ENV --data` goes back to a copy of it).
+
+## Enrolling deployment infrastructure
+
+Create a normal user first. Run `sudo passman-deploy enroll-infrastructure production`
+on the host (use `staging` separately). Enter the single-use output in the
+shared vaults panel within 15 minutes. The form appears while enrollment
+is pending. If it expires, run the command again. The first member can
+write settings and manage members. Ordinary boot approvals need no enrollment
+in this vault.
+
+Only invite people trusted with **all** recovery credentials. Every member
+can read them, including read-only members. Writers can change the interval
+and encrypted contents, including history. Treat history as editable. Managers must also be writers and can change the
+destination and uploader credential. The service reads current uploader
+settings in plaintext on disk. Its signed copy is covered by the vault
+version signature. The reader credential stays encrypted in the browser.
+Configuration history holds up to 20 changes in the current membership
+epoch and starts over on a membership change. Deleting values or history
+does not remove copies from older backups or other devices.
+
+These settings do not yet schedule or upload backups. Protect local
+deployment archives as carefully as the live data directory. Restoring an
+archive carrying an infrastructure binding into another environment is refused.
 
 ## Updating passman-deploy
 

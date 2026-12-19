@@ -1,7 +1,7 @@
 //! Storage of shared vaults (see `passman_crypto::sharing` for what is in
-//! them). The server can't read them, and checks every record and version it
-//! stores the same way members' browsers do, so it doesn't store anything a
-//! member would refuse.
+//! them). Only the infrastructure vault exposes a signed service settings
+//! frame. Tables and recovery settings remain encrypted. The server verifies
+//! signed records and versions before storing them.
 //!
 //! Each vault is a directory in `server_data/.shared/vaults/<id>/`:
 //! - `meta.json`: its creator, limits, the policy it was created under and

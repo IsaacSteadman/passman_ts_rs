@@ -13,7 +13,12 @@ import {
 import { credentialHeaders } from "./loginArea";
 import { mergeVaults, valuesEqual, withoutEntries } from "./merge";
 import type { HistoryEntry, SharingContact, SharingData } from "./PassTable";
-import { fromBase64Url, toBase64Url } from "./passman_crypto_glue";
+import {
+  encryptBlob,
+  decryptBlob,
+  fromBase64Url,
+  toBase64Url,
+} from "./passman_crypto_glue";
 import * as sc from "./sharingCrypto";
 import { serverFetch, serverUrl } from "./serverOrigin";
 
@@ -261,6 +266,18 @@ function mergeContent(
     history: merged.history,
   };
   if (minHistory != null) content.minHistory = minHistory;
+  if (remote.infrastructure) {
+    if (valuesEqual(remote.infrastructure, base.infrastructure))
+      content.infrastructure = structuredClone(local.infrastructure);
+    else {
+      content.infrastructure = structuredClone(remote.infrastructure);
+      if (
+        !valuesEqual(local.infrastructure, base.infrastructure) &&
+        !valuesEqual(local.infrastructure, remote.infrastructure)
+      )
+        conflicts.push("Infrastructure settings");
+    }
+  }
   return { merged: content, conflicts };
 }
 
@@ -355,6 +372,7 @@ export class SharedVault {
   static async create(
     client: SharingClient,
     name: string,
+    enrollment?: string,
   ): Promise<SharedVault> {
     const secret = client.identitySecret();
     const username = client.username();
@@ -365,7 +383,12 @@ export class SharedVault {
       write: true,
       manage: true,
     };
-    const id = sc.newVaultId();
+    if (
+      enrollment !== undefined &&
+      !/^[0-9a-f]{32}\.[0-9a-f]{64}$/.test(enrollment)
+    )
+      throw new Error("Invalid enrollment secret");
+    const id = enrollment?.split(".")[0] ?? sc.newVaultId();
     const { wire: recordWire, keys } = sc.newRecord(
       secret,
       null,
@@ -375,6 +398,20 @@ export class SharedVault {
       new Map([[username, own]]),
     );
     const content: sc.SharedContent = { name, tables: [], history: [] };
+    if (enrollment)
+      content.infrastructure = {
+        service: {
+          intervalHours: 6,
+          cloud: "commercial",
+          tenant: "",
+          drive: "",
+          folder: "",
+          writerId: "",
+          writerSecret: "",
+        },
+        recovery: { readerId: "", readerSecret: "" },
+        changes: [],
+      };
     const versionWire = sc.sealVersion(
       secret,
       { vaultId: id, epoch: 0, version: 1, author: username, rekey: false },
@@ -382,6 +419,9 @@ export class SharedVault {
       content,
     );
     await client.ok("POST", "/shared-vaults", {
+      headers: enrollment
+        ? { "X-Passman-Enrollment": enrollment.split(".")[1] }
+        : undefined,
       body: sc.encodeFrames([recordWire, versionWire]),
     });
     const vault = new SharedVault(
@@ -449,10 +489,14 @@ export class SharedVault {
         client.username(),
       );
     };
-    const syncedEpoch = sc.unverifiedVersionBody(cached.synced).epoch;
+    const wire =
+      cached.sealedEpoch == null
+        ? cached.synced
+        : decryptBlob(keysFor(cached.sealedEpoch).tables, cached.synced);
+    const syncedEpoch = sc.unverifiedVersionBody(wire).epoch;
     const synced = {
-      wire: cached.synced,
-      ...sc.decryptVersion(cached.synced, keysFor(syncedEpoch)),
+      wire,
+      ...sc.decryptVersion(wire, keysFor(syncedEpoch)),
     };
     const data = cached.pending
       ? sc.decryptPending(keysFor(cached.pending.epoch), cached.pending.blob)
@@ -894,6 +938,9 @@ export class SharedVault {
       // its own history
       const content: sc.SharedContent = {
         name: this.synced.content.name,
+        infrastructure: this.synced.content.infrastructure
+          ? { ...this.synced.content.infrastructure, changes: [] }
+          : undefined,
         tables: this.synced.content.tables,
         boot: this.synced.content.boot,
         minHistory: this.synced.content.minHistory,
@@ -1114,7 +1161,15 @@ export class SharedVault {
       account,
       vaultId: this.id,
       records: this.records.map((r) => r.wire),
-      synced: this.synced.wire,
+      sealedEpoch:
+        this.synced.body.v === 2 ? this.synced.body.epoch : undefined,
+      synced:
+        this.synced.body.v === 2
+          ? encryptBlob(
+              this.keysFor(this.synced.body.epoch).tables,
+              this.synced.wire,
+            )
+          : this.synced.wire,
       pending: this.hasUnsavedChanges()
         ? { epoch, blob: sc.encryptPending(this.keysFor(epoch), this.data) }
         : null,

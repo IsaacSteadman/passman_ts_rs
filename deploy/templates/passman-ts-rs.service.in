@@ -13,6 +13,7 @@ Group=@@USER@@
 # @@LIVE@@ is the deployment passman-deploy switched to: the release, and
 # a copy of the data made for it (under @@STATE_DIR@@/versions)
 ExecStart=@@LIVE@@/release/bin/passman_ts_rs
+Environment=PASSMAN_ENVIRONMENT=@@ENV@@
 Environment=PORT=@@PORT@@
 Environment=PASSMAN_DATA_DIR=@@LIVE@@/data
 Environment=PASSMAN_DIST_DIR=@@LIVE@@/release/dist
