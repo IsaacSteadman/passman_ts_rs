@@ -78,7 +78,9 @@ strong passphrase. It includes the personal vault's tables, history (including
 deleted values), revision, sharing identity and contacts, machine policies and
 private release keys. It also captures the current contents and current-epoch
 history of accepted shared vaults loaded on this device. Let sharing finish
-syncing first. Keep the file and password accessible independently of Passman.
+syncing first. Clear **Include personal and shared vault history** to leave
+earlier and deleted values out of this download. This leaves live history
+unchanged. Encrypted selections always omit history. Keep the file and password accessible independently of Passman.
 
 For full personal recovery, use the same username and namespace in an empty
 account, select the file, unlock it and explicitly choose full restore. Only

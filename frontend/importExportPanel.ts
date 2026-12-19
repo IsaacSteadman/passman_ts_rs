@@ -38,6 +38,7 @@ export function initImportExportPanel(
   const backupConfirm = field<HTMLInputElement>(
     "input[name='backup-pass-confirm']",
   );
+  const includeHistory = field<HTMLInputElement>("input[name=backup-history]");
   const backupButton = field<HTMLButtonElement>(
     "button[name='download-backup']",
   );
@@ -128,6 +129,13 @@ export function initImportExportPanel(
     const snapshot: Snapshot = partial
       ? { vault: selection(vault) }
       : { vault, account: account(), shared: shared() };
+    if (!partial && !includeHistory.checked) {
+      snapshot.vault = { ...vault, history: [] };
+      snapshot.shared = snapshot.shared?.map((item) => ({
+        ...item,
+        vault: { ...item.vault, history: [] },
+      }));
+    }
     if (
       partial &&
       !snapshot.vault.tables.length &&
@@ -250,6 +258,17 @@ export function initImportExportPanel(
       names.append(item);
     }
     preview.replaceChildren(summary, names);
+    if (snapshot.account) {
+      const count =
+        snapshot.vault.history.length +
+        (snapshot.shared ?? []).reduce(
+          (sum, item) => sum + item.vault.history.length,
+          0,
+        );
+      const history = document.createElement("p");
+      history.textContent = `History entries in this backup: ${count}`;
+      preview.append(history);
+    }
     function option(name: string, text: string, value = "on") {
       const label = document.createElement("label");
       label.style.display = "block";
@@ -449,6 +468,7 @@ export function initImportExportPanel(
       resetImport();
       backupPass.value = backupConfirm.value = "";
       backupStatus.textContent = importStatus.textContent = "";
+      includeHistory.checked = true;
       choices.replaceChildren();
       dest.replaceChildren();
       details.open = false;

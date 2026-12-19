@@ -682,7 +682,7 @@
             <form name="backup">
               <p class="pm-device-status">
                 <strong>Encrypted backup.</strong> Includes your personal vault,
-                deleted values in history, sharing identity, machine release keys
+                sharing identity, machine release keys
                 and copies of loaded, accepted shared vaults. Check shared vaults
                 have synced first. Server settings and other accounts are
                 excluded.
@@ -705,6 +705,11 @@
                   autocomplete="new-password"
                 />
               </div>
+              <label>
+                <input type="checkbox" name="backup-history" checked />
+                Include personal and shared vault history in the full backup
+                (may contain deleted secrets)
+              </label>
               <div class="pm-device-actions">
                 <button
                   type="submit"

@@ -218,6 +218,34 @@ test.describe("Import & Export", () => {
     await contextB.close();
   });
 
+  test("omitting history leaves live history available for the next backup", async ({
+    page,
+  }) => {
+    await registerAndLogin(page, uniqueUsername());
+    await chooseFile(page, "chrome.csv", CHROME_CSV);
+    await confirmImport(page);
+    const toggle = panel(page).locator("[name=backup-history]");
+    await expect(toggle).toBeChecked();
+    for (const include of [false, true]) {
+      await toggle.setChecked(include);
+      await page.fill("[name=backup-pass]", BACKUP_PASSWORD);
+      await page.fill("[name=backup-pass-confirm]", BACKUP_PASSWORD);
+      const download = page.waitForEvent("download");
+      await page.click("[name=download-backup]");
+      await chooseFile(
+        page,
+        "copy.passman",
+        await readFile(await (await download).path(), "utf8"),
+      );
+      await page.fill("[name=import-pass]", BACKUP_PASSWORD);
+      await page.click("[name=unlock-import]");
+      await expect(panel(page).locator("[name=import-preview]")).toContainText(
+        `History entries in this backup: ${include ? 1 : 0}`,
+      );
+      await page.click("[name=cancel-import]");
+    }
+  });
+
   test("an unencrypted export has the tables but not the history", async ({
     page,
   }) => {
