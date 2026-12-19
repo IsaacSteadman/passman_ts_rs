@@ -133,7 +133,7 @@ sudo passman-deploy promote
 
 `scripts/release.sh` builds the bundle for the commit checked out,
 `target/bundles/passman-ts-rs-<commit>`, points `target/bundles/latest` at
-it and prints the command to deploy it. `deploy` follows the link once and
+it and ends by printing the commands to deploy it. `deploy` follows the link once and
 copies what it points at into `/opt/passman-ts-rs/releases/`, so the bundle
 can be deleted after.
 

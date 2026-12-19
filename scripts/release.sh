@@ -2,8 +2,9 @@
 # Builds a release bundle for deploy/passman-deploy:
 # target/bundles/passman-ts-rs-<commit>/ with the server (bin/), the web app
 # (dist/), the deploy tool and templates (deploy/) and RELEASE (the commit),
-# and points target/bundles/latest at it. Run as a normal user; deploying it
-# needs root:
+# and points target/bundles/latest at it. Run as a normal user (not through
+# npm: its `npm ci` replaces node_modules); it ends by printing what to run as
+# root to deploy it:
 #   sudo passman-deploy deploy staging <repo>/target/bundles/latest
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -53,6 +54,15 @@ fi
 # typed (passman-deploy follows the link once, then copies what it points at)
 ln -s "passman-ts-rs-$commit" target/bundles/.latest.tmp
 mv -T target/bundles/.latest.tmp target/bundles/latest
-echo "--- Built $commit; to deploy it (as root): ---" >&2
-echo "  passman-deploy deploy staging $PWD/target/bundles/latest" >&2
 echo "$PWD/$out"
+# (last, so it's what's left on the screen)
+cat >&2 <<EOT
+
+Built $commit. To deploy it, as root:
+
+  passman-deploy deploy staging $PWD/target/bundles/latest
+
+then, once staging looks right:
+
+  passman-deploy promote
+EOT
