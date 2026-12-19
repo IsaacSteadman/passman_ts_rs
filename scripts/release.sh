@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Builds a release bundle for deploy/passman-deploy:
 # target/bundles/passman-ts-rs-<commit>/ with the server (bin/), the web app
-# (dist/), the deploy tool and templates (deploy/) and RELEASE (the commit).
-# Run as a normal user; deploying it needs root:
-#   sudo passman-deploy deploy staging target/bundles/passman-ts-rs-<commit>
+# (dist/), the deploy tool and templates (deploy/) and RELEASE (the commit),
+# and points target/bundles/latest at it. Run as a normal user; deploying it
+# needs root:
+#   sudo passman-deploy deploy staging <repo>/target/bundles/latest
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -48,4 +49,10 @@ if [ -n "$(find "$out" ! -type f ! -type d)" ]; then
   echo "The bundle has something other than files and directories." >&2
   exit 1
 fi
+# target/bundles/latest: the newest bundle, so deploying it needs no commit
+# typed (passman-deploy follows the link once, then copies what it points at)
+ln -s "passman-ts-rs-$commit" target/bundles/.latest.tmp
+mv -T target/bundles/.latest.tmp target/bundles/latest
+echo "--- Built $commit; to deploy it (as root): ---" >&2
+echo "  passman-deploy deploy staging $PWD/target/bundles/latest" >&2
 echo "$PWD/$out"

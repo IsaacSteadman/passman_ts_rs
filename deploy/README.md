@@ -113,8 +113,8 @@ so one link says both what release an environment runs and on which data.
 3. Build a release, then install from it and deploy it to staging:
 
    ```sh
-   scripts/release.sh            # prints target/bundles/passman-ts-rs-<commit>
-   B=target/bundles/passman-ts-rs-<commit>
+   scripts/release.sh            # builds target/bundles/passman-ts-rs-<commit>
+   B=target/bundles/latest       # (a link to the newest bundle)
    sudo $B/deploy/passman-deploy install --config deploy/deploy.json
    sudo passman-deploy deploy staging $B
    sudo passman-deploy show-password staging   # to create accounts
@@ -125,11 +125,17 @@ so one link says both what release an environment runs and on which data.
 ## Releases
 
 ```sh
-git commit …; scripts/release.sh
-sudo passman-deploy deploy staging target/bundles/passman-ts-rs-<commit>
+git commit …; scripts/release.sh   # as yourself: it needs cargo and npm
+sudo passman-deploy deploy staging target/bundles/latest
 # try it at the staging domain, then
 sudo passman-deploy promote
 ```
+
+`scripts/release.sh` builds the bundle for the commit checked out,
+`target/bundles/passman-ts-rs-<commit>`, points `target/bundles/latest` at
+it and prints the command to deploy it. `deploy` follows the link once and
+copies what it points at into `/opt/passman-ts-rs/releases/`, so the bundle
+can be deleted after.
 
 `deploy` and `promote` stop the service, copy its data into a new version,
 switch to the release and wait up to 30 seconds for it to answer (as that
