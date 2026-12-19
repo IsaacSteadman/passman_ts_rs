@@ -7,6 +7,7 @@ use super::{
 };
 use crate::{rate_limit::ServerPassRejected, shared_vaults::VaultState};
 use actix_web::{HttpRequest, HttpResponse, get, web};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use passman_crypto::sharing::{RecordBody, VersionBody, decode_frames};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -18,6 +19,7 @@ struct Enrollment {
     id: String,
     expires: u64,
     digest: Vec<u8>,
+    signer: [u8; 32],
 }
 
 async fn binding(app: &AppState) -> Result<Option<Enrollment>, HttpResponse> {
@@ -55,9 +57,14 @@ pub async fn status(
         Ok(o) => o,
         Err(e) => return e,
     };
+    let pending = entry.filter(|b| b.pending(&app));
+    let signer = pending
+        .as_ref()
+        .and_then(|b| passman_crypto::sharing::identity_bundle(&b.signer).ok())
+        .map(|s| URL_SAFE_NO_PAD.encode(s));
     HttpResponse::Ok()
         .insert_header(("Cache-Control", "no-store"))
-        .json(serde_json::json!({"pending":entry.is_some_and(|b|b.pending(&app))}))
+        .json(serde_json::json!({"pending":pending.is_some(), "signer":signer}))
 }
 
 fn denied() -> HttpResponse {
@@ -66,7 +73,9 @@ fn denied() -> HttpResponse {
 
 #[derive(Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Config {
+pub(crate) struct Config {
+    #[serde(default)]
+    pub recipient: String,
     interval_hours: u8,
     cloud: String,
     tenant: String,
@@ -75,13 +84,17 @@ struct Config {
     writer_id: String,
     writer_secret: String,
 }
-fn config(wire: &[u8]) -> Result<Config, HttpResponse> {
+pub(crate) fn config(wire: &[u8]) -> Result<Config, HttpResponse> {
     let outer = decode_frames(wire, 4).map_err(|_| denied())?;
     let parts = decode_frames(outer[2], 2).map_err(|_| denied())?;
     let c: Config = serde_json::from_slice(parts[0]).map_err(|_| denied())?;
+    if !c.recipient.is_empty() {
+        let bundle = URL_SAFE_NO_PAD.decode(&c.recipient).map_err(|_| denied())?;
+        passman_crypto::sharing::check_bundle(&bundle).map_err(|_| denied())?;
+    }
     if !(1..=6).contains(&c.interval_hours)
         || parts[1].len() < 40
-        || parts[0].len() > 8192
+        || parts[0].len() > 16384
         || !matches!(
             c.cloud.as_str(),
             "commercial" | "gcc-high" | "dod" | "china"
@@ -150,13 +163,14 @@ pub async fn authorize_change(
     }
     let new = config(wire)?;
     let author = state.record.member(&version.author).ok_or_else(denied)?;
-    if !author.manage {
+    {
         let old_wire = tokio::fs::read(app.shared_vaults.current_path(&record.vault_id))
             .await
             .map_err(|_| denied())?;
         let mut old = config(&old_wire)?;
         old.interval_hours = new.interval_hours;
-        if old != new {
+        if (!author.manage && old != new) || (!old.recipient.is_empty() && new.recipient.is_empty())
+        {
             return Err(denied());
         }
     }

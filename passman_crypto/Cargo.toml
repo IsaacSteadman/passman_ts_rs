@@ -13,7 +13,7 @@ aes-gcm = "0.11"
 anyhow = "1.0.100"
 argon2 = "0.5.3"
 base64 = "0.23.1"
-chacha20poly1305 = "0.10"
+chacha20poly1305 = { version = "0.10", features = ["stream"] }
 const-oid = { version = "0.10", features = ["db"] }
 der = { version = "0.8", features = ["alloc", "pem", "oid", "derive"] }
 ed25519-dalek = { version = "3", features = ["pkcs8", "pem"] }

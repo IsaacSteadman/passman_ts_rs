@@ -9,7 +9,7 @@ ExecStart=@@SBIN@@ backup --scheduled
 Nice=10
 UMask=0077
 # The per-environment service takes the snapshot via its local socket.
-CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_SETUID CAP_SETGID
 NoNewPrivileges=yes
 ProtectSystem=strict
 ReadWritePaths=@@BACKUPS@@

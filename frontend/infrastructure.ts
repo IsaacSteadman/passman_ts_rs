@@ -1,5 +1,12 @@
 import type { SharedVault } from "./sharedVaultModel";
-import type { Infrastructure } from "./sharingCrypto";
+import {
+  type Infrastructure,
+  identityBundle,
+  newIdentitySecret,
+  fingerprintOf,
+} from "./sharingCrypto";
+import { readImportFile } from "./vaultTransfer";
+import { toBase64Url, fromBase64Url } from "./passman_crypto_glue";
 import { valuesEqual } from "./merge";
 
 export function infrastructureSettings(
@@ -12,6 +19,7 @@ export function infrastructureSettings(
   hint.textContent =
     "Deployment infrastructure · All members can read recovery secrets. Service settings are signed but readable on the server. Cloud uploads are not enabled yet.";
   form.append(hint);
+  form.append(recoveryControls(vault, current));
   const draft = structuredClone(current);
   const moderator = vault.canManage() && vault.canWrite();
   const row = (text: string, input: HTMLInputElement | HTMLSelectElement) => {
@@ -75,6 +83,15 @@ export function infrastructureSettings(
       draft.service.intervalHours = Number(interval.value);
       draft.service.cloud = cloud.value as typeof draft.service.cloud;
       if (valuesEqual(current, draft)) return;
+      if (
+        !valuesEqual(current.recovery, draft.recovery) ||
+        ["tenant", "drive", "folder", "cloud"].some(
+          (k) =>
+            current.service[k as keyof Infrastructure["service"]] !==
+            draft.service[k as keyof Infrastructure["service"]],
+        )
+      )
+        delete draft.keyring.verified;
       draft.changes = [
         ...current.changes,
         {
@@ -104,4 +121,124 @@ export function infrastructureSettings(
   }
   form.append(changes);
   return form;
+}
+
+function recoveryControls(vault: SharedVault, current: Infrastructure) {
+  const controls = document.createElement("fieldset");
+  const status = document.createElement("p");
+  const ring = current.keyring;
+  if (!ring) {
+    status.textContent = "This preview vault needs new infrastructure enrollment before backups can be encrypted.";
+    controls.append(status);
+    return controls;
+  }
+  const active = current.service.recipient;
+  status.textContent = active
+    ? "Active backup recipient " +
+      fingerprintOf(fromBase64Url(active)) +
+      " · " +
+      Math.max(0, ring.secrets.length - 1) +
+      " retired keys."
+    : "Deployment backups are still local and unencrypted.";
+  controls.append(status);
+  const prompt = document.createElement("p");
+  prompt.textContent =
+    ring.pending || !ring.verified
+      ? "Recovery copy needed. Download a full encrypted .passman backup from Import & Export, then reopen it here. A pending key becomes active only after verification."
+      : "Recovery copy verified " + new Date(ring.verified).toLocaleString();
+  controls.append(prompt);
+  if (!vault.canManage() || !vault.canWrite()) return controls;
+  const apply = async (next: Infrastructure) => {
+    if (
+      !controls.isConnected ||
+      vault.removed ||
+      !vault.canManage() ||
+      !vault.canWrite() ||
+      !valuesEqual(current, vault.data.infrastructure)
+    )
+      throw new Error("Settings changed. Reopen the vault.");
+    vault.data.infrastructure = next;
+    await vault.save();
+  };
+  if (!ring.pending) {
+    const rotate = document.createElement("button");
+    rotate.type = "button";
+    rotate.textContent = "Prepare new backup key pair";
+    rotate.onclick = async () => {
+      const next = structuredClone(current);
+      next.keyring.pending = newIdentitySecret();
+      try {
+        await apply(next);
+      } catch (e) {
+        prompt.textContent = String(e);
+      }
+    };
+    controls.append(rotate);
+  }
+  const file = document.createElement("input");
+  file.type = "file";
+  file.accept = ".passman";
+  file.setAttribute("aria-label", "Recovery copy");
+  const user = document.createElement("input");
+  user.placeholder = "Original username";
+  user.hidden = true;
+  const password = document.createElement("input");
+  password.type = "password";
+  password.autocomplete = "off";
+  password.placeholder = "Recovery copy password";
+  const verify = document.createElement("button");
+  verify.type = "button";
+  verify.disabled = true;
+  verify.textContent = ring.pending
+    ? "Verify copy and activate key"
+    : "Verify recovery copy";
+  file.onchange = async () => {
+    const selected = file.files?.[0];
+    verify.disabled = true;
+    if (!selected) return;
+    try {
+      const source = await readImportFile(selected);
+      if (source.kind !== "backup")
+        throw new Error("Select an encrypted .passman backup.");
+      if (file.files?.[0] !== selected) return;
+      user.hidden = source.mode !== "account";
+      verify.disabled = false;
+      verify.onclick = async () => {
+        try {
+          if (file.files?.[0] !== selected) return;
+          const snapshot = source.unlock(password.value, user.value);
+          const match = snapshot.shared?.some(({ vault: v }) => {
+            const saved = (v as { infrastructure?: Infrastructure })
+              .infrastructure;
+            return (
+              saved &&
+              valuesEqual(saved.keyring, ring) &&
+              valuesEqual(saved.recovery, current.recovery) &&
+              valuesEqual(saved.service, current.service)
+            );
+          });
+          if (!match)
+            throw new Error(
+              "This copy lacks the current recovery keys or settings. Download a new full backup.",
+            );
+          const next = structuredClone(current);
+          if (ring.pending) {
+            next.service.recipient = toBase64Url(identityBundle(ring.pending));
+            next.keyring.secrets.unshift(ring.pending);
+            delete next.keyring.pending;
+          }
+          next.keyring.verified = new Date().toISOString();
+          await apply(next);
+        } catch (e) {
+          prompt.textContent = String(e);
+        } finally {
+          password.value = "";
+        }
+      };
+    } catch (e) {
+      prompt.textContent = String(e);
+    }
+  };
+  controls.append(file, user, password, verify);
+  return controls;
 }

@@ -398,9 +398,15 @@ export class SharedVault {
       new Map([[username, own]]),
     );
     const content: sc.SharedContent = { name, tables: [], history: [] };
-    if (enrollment)
+    if (enrollment) {
+      const { signer } = await (
+        await client.ok("GET", "/infrastructure/enrollment")
+      ).json();
+      if (!signer) throw new Error("Enrollment expired or already used.");
       content.infrastructure = {
+        keyring: { signer, pending: sc.newIdentitySecret(), secrets: [] },
         service: {
+          recipient: "",
           intervalHours: 6,
           cloud: "commercial",
           tenant: "",
@@ -412,6 +418,7 @@ export class SharedVault {
         recovery: { readerId: "", readerSecret: "" },
         changes: [],
       };
+    }
     const versionWire = sc.sealVersion(
       secret,
       { vaultId: id, epoch: 0, version: 1, author: username, rekey: false },

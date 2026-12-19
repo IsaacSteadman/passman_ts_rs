@@ -78,6 +78,7 @@ export interface VerifiedRecord {
  *  the current epoch's history (encrypted separately, so past epochs'
  *  history can be kept without their tables). */
 export interface ServiceConfig {
+  recipient: string;
   intervalHours: number;
   cloud: "commercial" | "gcc-high" | "dod" | "china";
   tenant: string;
@@ -87,6 +88,12 @@ export interface ServiceConfig {
   writerSecret: string;
 }
 export interface Infrastructure {
+  keyring: {
+    signer: string;
+    pending?: string;
+    secrets: string[];
+    verified?: string;
+  };
   service: ServiceConfig;
   recovery: { readerId: string; readerSecret: string };
   changes: {
@@ -307,6 +314,7 @@ export function newRecord(
 /** The JSON of a vault's tables, name and settings, as encrypted. */
 export function tablesPlaintext(content: SharedContent): string {
   return JSON.stringify({
+    keyring: content.infrastructure?.keyring,
     recovery: content.infrastructure?.recovery,
     changes: content.infrastructure?.changes,
     name: content.name,
@@ -398,6 +406,7 @@ export function decryptVersion(
     header.v === 2 ? decodeFrames(tables, 2) : [null, tables];
   const tablesJson = decoder.decode(decryptBlob(keys.tables, encrypted));
   const parsed = JSON.parse(tablesJson) as {
+    keyring: Infrastructure["keyring"];
     recovery: Infrastructure["recovery"];
     changes: Infrastructure["changes"];
     name: string;
@@ -412,6 +421,7 @@ export function decryptVersion(
       infrastructure: service
         ? {
             service: JSON.parse(decoder.decode(service)),
+            keyring: parsed.keyring,
             recovery: parsed.recovery,
             changes: parsed.changes,
           }

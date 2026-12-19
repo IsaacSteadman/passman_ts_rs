@@ -51,9 +51,9 @@ class Backups(unittest.TestCase):
         marker = self.data / "server_data/.push/test-change"
         marker.write_bytes(b"before")
 
-        def archive(env, c, data):
+        def archive(env, c, data, token):
             marker.write_bytes(b"after")
-            return original(env, c, data)
+            return original(env, c, data, token)
 
         self.api["archive_data"] = archive
         first = backup("production", self.c, True)

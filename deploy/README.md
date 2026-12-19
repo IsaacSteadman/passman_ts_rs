@@ -243,3 +243,51 @@ service stopped, and runs on the copy), and only beyond the last
 live data doesn't, so it's kept until you remove it by hand; `status` lists
 them. Backup archives beyond `keepBackups` are deleted (the data in them is
 in the data versions, or in newer archives).
+
+## Deployment recovery
+
+The initial recipient is pending. In the infrastructure vault, save the
+configuration, download a full encrypted personal backup, and reopen that
+file with **Verify copy and activate key**. History is optional. The
+recovery copy contains the pending private key, so it works immediately
+after activation. Keep independent copies on multiple trusted devices.
+The signing key is specific to the deployment and readable by the host.
+Its public key is pinned in the personal copy. Only the recipient public
+key is exposed to the uploader. An administrator who controls the running
+host can sign misleading backups, and a compromised web client can steal
+unlocked secrets. Keep a verified offline client and test restores.
+
+Before activation, local archives are ordinary private tar.zst files and
+contain service secrets. Earlier files remain unencrypted. After activation,
+the next backup streams compressed data through X-Wing envelope encryption
+and XChaCha20-Poly1305 STREAM into a signed `.pmbackup` file. The backup
+directory records that encryption is required, including across rollbacks.
+Do not remove that marker. To rotate, choose **Prepare new backup key pair**,
+download another personal copy and verify it. Existing keys stay in the
+encrypted keyring even if history is omitted. Older personal copies cannot
+open archives made for a newer recipient.
+
+On a trusted device, open the offline backup dialog, choose the personal
+copy, then choose a deployment archive before unlocking. For archives over
+128 MiB or low-memory devices, use a verified native build on encrypted
+storage instead. The native command prompts locally and requires Python 3
+and zstd. The output is an unencrypted archive containing credentials.
+
+```sh
+python3 scripts/recover.py target/release/passman_ts_rs recovery.passman copy.pmbackup restored.tar.zst
+tar --zstd -xOf restored.tar.zst backup.json
+sudo passman-deploy restore production restored.tar.zst
+```
+
+Inspect the environment, release and capture time before restoring. A valid
+signature does not prove freshness. Old snapshots can revive revoked
+machines or memberships and lose recent audit entries. Keep the restored
+server isolated until those registrations and permissions are reconciled.
+
+The preview builds before archive support had no signing identity. Start
+with fresh enrollment on an empty installation. Never roll an enrolled
+deployment back to such a build. If restored data predates activation, open
+the infrastructure vault and verify a full personal recovery copy again
+before resuming encrypted backups. The helper checks the retained signed
+membership chain from its oldest retained record. As with shared vaults,
+the host's copy of that first record is a trust boundary.

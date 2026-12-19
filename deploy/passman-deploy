@@ -39,6 +39,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
@@ -1167,22 +1168,72 @@ def cmd_rollback(args):
     say(f"{env} runs {target['release']} again")
 
 
-def archive_data(env, c, data):
+def local_archives(directory, env):
+    for ext in ("tar.zst", "pmbackup"):
+        yield from directory.glob(f"{env}-*.{ext}")
+
+
+def helper_options(c):
+    # Never run a release helper as root or inherit a server configuration.
+    opts = dict(env={"PATH": "/usr/bin:/bin"})
+    if os.geteuid() == 0:
+        opts.update(user=c["user"], group=c["user"], extra_groups=[])
+    return opts
+
+
+def archive_data(env, c, data, token=None):
     target_dir = BACKUPS / env
     for leftover in target_dir.glob(".*.tmp"):
         remove(leftover)
-    name = unused_name(target_dir, f"{env}-{now_id()}", ".tar.zst")
+    helper = live_link(env) / "release/bin/passman_ts_rs"
+    def archive_cmd(action):
+        return [helper, "--archive", action, data, env]
+    encrypted = False
+    if infrastructure_binding(data, env):
+        opts = helper_options(c)
+        if subprocess.check_output([helper, "--archive", "version"], timeout=10, **opts) != b"passman-archive-1\n":
+            raise Fail("install a release with archive support")
+        mode = subprocess.check_output(archive_cmd("mode"), timeout=30, **opts).decode().strip()
+        if mode not in ("local", "encrypted"):
+            raise Fail("invalid archive mode")
+        encrypted = mode == "encrypted"
+    required = target_dir / ".encryption-required"
+    if encrypted:
+        if not required.exists():
+            write_file(required, "1", 0o600)
+    elif required.exists() or any(target_dir.glob("*.pmbackup")):
+        raise Fail("encryption required: verify a full recovery copy and activate the pending recipient")
+    name = unused_name(target_dir, f"{env}-{now_id()}", ".pmbackup" if encrypted else ".tar.zst")
     tmp = target_dir / f".{name}.tmp"
     try:
         check_space(target_dir, size_of(data))
-        run("tar", "--zstd", "-C", data, "-cf", tmp, "config.json", "policies.json", "server_data")
-        os.chmod(tmp, 0o600)
-        # Read the compressed stream through EOF, including its checksum.
-        run("zstd", "-q", "-t", tmp)
+        tar = ["tar", "--zstd", "-C", data, "-cf", "-", "config.json", "policies.json", "server_data"]
+        with tempfile.TemporaryDirectory(dir=target_dir, prefix=".manifest-", suffix=".tmp") as scratch, tmp.open("xb") as out:
+            manifest = dict(environment=env, release=live(env, c)[0], created=int(time.time()),
+                            generation=token or generation(data))
+            Path(scratch, "backup.json").write_text(json.dumps(manifest))
+            tar.extend(["-C", scratch, "backup.json"])
+            os.fchmod(out.fileno(), 0o600)
+            if encrypted:
+                with subprocess.Popen(tar, stdout=subprocess.PIPE) as source:
+                    try:
+                        subprocess.run(archive_cmd("seal"), stdin=source.stdout, stdout=out, check=True, **opts)
+                    finally:
+                        source.stdout.close()
+                    if source.wait():
+                        raise Fail("could not archive deployment data")
+            else:
+                subprocess.run(tar, stdout=out, check=True)
+        if encrypted:
+            with tmp.open("rb") as source:
+                subprocess.run([*archive_cmd("verify"), str(tmp.stat().st_size)], stdin=source,
+                               check=True, **opts)
+        else:
+            run("zstd", "-q", "-t", tmp)
         put_in_place(tmp, target_dir / name)
     finally:
         remove(tmp)
-    kept = sorted(target_dir.glob(f"{env}-*.tar.zst"), key=lambda p: p.stat().st_mtime_ns)
+    kept = sorted(local_archives(target_dir, env), key=lambda p: p.stat().st_mtime_ns)
     for old in kept[: max(0, len(kept) - c["keepBackups"])]:
         remove(old)
     return target_dir / name
@@ -1249,7 +1300,7 @@ def backup(env, c, scheduled=False):
     with control(c, b"PM01") as client:
         if client.recv(2, socket.MSG_WAITALL) != b"OK":
             raise Fail("the service could not capture a consistent snapshot")
-        archive = archive_data(env, c, state_dir(c) / "capture.tmp")
+        archive = archive_data(env, c, state_dir(c) / "capture.tmp", token)
     write_file(tracker, json.dumps(dict(time=started, generation=token, archive=archive.name)), 0o600)
     return archive
 
@@ -1294,6 +1345,9 @@ def enrolled(data, binding):
 def cmd_restore(args):
     env = args.env
     archive = Path(args.archive).resolve()
+    with archive.open("rb") as src:
+        if src.read(22).startswith(b"Passman deployment"):
+            raise Fail("decrypt the archive offline with scripts/recover.py before restore")
     with Lock():
         envs = load_config()
         c = envs[env]
@@ -1312,6 +1366,11 @@ def cmd_restore(args):
             # directory, links out of it and device files
             with tarfile.open(archive, "r:zst") as tar:
                 tar.extractall(tmp, filter="data")
+            manifest = tmp / "backup.json"
+            if manifest.exists():
+                if json.loads(manifest.read_bytes()).get("environment") != env:
+                    raise Fail("archive belongs to another environment")
+                manifest.unlink()
             binding = infrastructure_binding(tmp, env)
             if binding and not enrolled(tmp, binding):
                 # A restore must never reactivate a single-use secret.
@@ -1399,7 +1458,7 @@ def cmd_status(args):
         unit = f"{c['unit']}.service"
         active = run("systemctl", "is-active", unit, check=False, capture=True).stdout.strip()
         running = running_release(c)
-        backups = sorted((BACKUPS / env).glob(f"{env}-*.tar.zst"))
+        backups = sorted(local_archives(BACKUPS / env, env))
         say(f"{env}: https://{c['domain']} → 127.0.0.1:{c['port']} ({unit} {active}, "
             f"{'answering' if answers(c, '/') else 'NOT answering'})")
         if release is None:
@@ -1441,7 +1500,7 @@ def cmd_enroll_infrastructure(args):
         else:
             vault_id = secrets.token_hex(16)
         secret = secrets.token_hex(32)
-        binding = dict(id=vault_id, environment=args.env, digest=list(hashlib.sha256(secret.encode()).digest()),
+        binding = dict(id=vault_id, environment=args.env, signer=list(secrets.token_bytes(32)), digest=list(hashlib.sha256(secret.encode()).digest()),
                        expires=now + 900)
         # A random temporary name avoids following service-owned temp links.
         tmp = root / (".enroll-" + secrets.token_hex(16))

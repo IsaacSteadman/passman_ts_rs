@@ -22,6 +22,7 @@ use std::{
 };
 use tokio::sync::Semaphore;
 
+mod archive_cli;
 mod boot;
 mod config;
 mod push;
@@ -88,6 +89,12 @@ async fn app_state(
 
 #[actix_web::main]
 async fn main() -> anyhow::Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--recover") {
+        return archive_cli::recover(&std::env::args().skip(2).collect::<Vec<_>>());
+    }
+    if std::env::args().nth(1).as_deref() == Some("--archive") {
+        return archive_cli::run(&std::env::args().skip(2).collect::<Vec<_>>());
+    }
     // config.json, policies.json and server_data/: PASSMAN_DATA_DIR in a
     // deployment, else the checkout (as `cargo run` sets CARGO_MANIFEST_DIR)
     let base_dir = PathBuf::from(

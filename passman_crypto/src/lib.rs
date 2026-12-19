@@ -1,3 +1,4 @@
+pub mod archive;
 pub mod boot;
 pub mod keys;
 pub mod push;
@@ -570,4 +571,9 @@ pub fn push_decapsulate(
     push::decapsulate(secret, ciphertext, subscription_id)
         .map(|k| k.to_vec())
         .map_err(js_err)
+}
+
+#[wasm_bindgen]
+pub fn archive_open(data: &[u8], keys: &[u8], signer: &[u8]) -> Result<Vec<u8>, JsError> {
+    archive::open(data, keys, signer).map_err(js_err)
 }

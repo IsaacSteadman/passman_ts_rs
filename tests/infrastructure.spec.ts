@@ -113,6 +113,80 @@ issue(SimpleNamespace(env="staging"))
     await expect(cards.locator("[name=writerSecret]")).toHaveValue(
       "writer-test",
     );
+    await page.locator("details[name=import-export] > summary").click();
+    await page.uncheck("[name=backup-history]");
+    await page.fill("#backup-pass", "offline-test");
+    await page.fill("#backup-pass-confirm", "offline-test");
+    const download = page.waitForEvent("download");
+    await page.click("[name=download-backup]");
+    const rescue = await readFile(await (await download).path());
+    const file = {
+      name: "recovery.passman",
+      mimeType: "application/octet-stream",
+      buffer: rescue,
+    };
+    await cards
+      .getByLabel("Recovery copy", { exact: true })
+      .setInputFiles(file);
+    await cards.getByPlaceholder("Recovery copy password").fill("offline-test");
+    const activated = page.waitForResponse(
+      (r) => r.url().includes("/version?") && r.request().method() === "PUT",
+    );
+    await cards.getByText("Verify copy and activate key").click();
+    expect((await activated).ok()).toBe(true);
+    await expect(cards).toContainText("Active backup recipient");
+    const archive = execFileSync(
+      "python3",
+      [
+        "-c",
+        `
+import runpy,sys,os
+from pathlib import Path
+p=Path(sys.argv[1])
+tool=runpy.run_path("deploy/passman-deploy")["archive_data"]
+(p/"staging").mkdir()
+(p/"release/bin").mkdir(parents=True)
+(p/"release/bin/passman_ts_rs").symlink_to(Path("target/debug/passman_ts_rs").resolve())
+tool.__globals__.update(BACKUPS=p,live_link=lambda env:p,live=lambda *_:("test","live"))
+print(tool("staging",{"keepBackups":15},p))
+`,
+        dir,
+      ],
+      { encoding: "utf8" },
+    ).trim();
+    expect(archive).toMatch(/\.pmbackup$/);
+    const personal = join(dir, "private.passman");
+    await writeFile(personal, rescue);
+    const desktop = execFileSync(
+      "target/debug/passman_ts_rs",
+      ["--recover", personal, archive],
+      { input: JSON.stringify(["", "offline-test"]) },
+    );
+    const encrypted = await readFile(archive);
+    expect(encrypted.includes("writer-test")).toBe(false);
+    await page.goto(url);
+    await page.waitForLoadState("networkidle");
+    await page.context().setOffline(true);
+    await page.click("#open-offline");
+    const offline = page.locator("#offline-backup");
+    await offline.locator("input[type=file]").setInputFiles(file);
+    await offline.locator("input[accept='.pmbackup']").setInputFiles(archive);
+    await offline.locator("[name=offline-pass]").fill("offline-test");
+    await offline.getByText("Unlock offline").click();
+    const restored = page.waitForEvent("download");
+    await offline
+      .getByText("Verify and download unencrypted deployment archive")
+      .click();
+    const path = await (await restored).path();
+    expect(await readFile(path)).toEqual(desktop);
+    const data = execFileSync("tar", [
+      "--zstd",
+      "-xOf",
+      path,
+      "server_data/.shared/vaults/" + id + "/current",
+    ]);
+    expect(data.includes("writer-test")).toBe(true);
+    expect(data.includes("reader-test")).toBe(false);
   } finally {
     server.kill();
     await rm(dir, { recursive: true, force: true });
