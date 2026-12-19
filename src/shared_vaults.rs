@@ -178,13 +178,45 @@ pub struct SharedVaults {
     pub identity_lock: tokio::sync::Mutex<()>,
 }
 
+/// Flushes `dir`'s entries to disk. Fsyncing a file doesn't cover its name,
+/// so a file renamed into (or removed from) `dir`, or a directory made in it,
+/// only survives a power cut once this has run: call it before reporting
+/// the change as done.
+pub async fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    fs::File::open(dir).await?.sync_all().await
+}
+
+/// `sync_dir` of the directory holding `path`.
+pub async fn sync_parent(path: &Path) -> std::io::Result<()> {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => sync_dir(parent).await,
+        _ => sync_dir(Path::new(".")).await,
+    }
+}
+
+/// Makes `dir` (and any missing parents) private to the service account,
+/// and durable.
 pub async fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    // the directories this makes, innermost first
+    let mut made = Vec::new();
+    let mut next = Some(dir);
+    while let Some(d) = next {
+        if d.as_os_str().is_empty() || fs::try_exists(d).await? {
+            break;
+        }
+        made.push(d.to_path_buf());
+        next = d.parent();
+    }
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(dir)
         .await?;
-    fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).await
+    fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).await?;
+    for d in made.iter().rev() {
+        sync_parent(d).await?;
+    }
+    Ok(())
 }
 
 /// Writes `data` to a temporary file, flushes it and renames it over `path`.
@@ -203,7 +235,8 @@ pub async fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     f.write_all(data).await?;
     f.sync_all().await?;
     drop(f);
-    fs::rename(&tmp_path, path).await
+    fs::rename(&tmp_path, path).await?;
+    sync_parent(path).await
 }
 
 async fn read_optional(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
@@ -216,6 +249,7 @@ async fn read_optional(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
 
 async fn remove_optional(path: &Path) -> std::io::Result<()> {
     match fs::remove_file(path).await {
+        Ok(()) => sync_parent(path).await,
         Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     }
@@ -392,12 +426,14 @@ impl SharedVaults {
                 Some(next) if parse_version(&next)?.epoch == seq => {
                     self.archive(id, version.epoch, &current).await?;
                     fs::rename(self.next_path(id), self.current_path(id)).await?;
+                    sync_parent(&self.current_path(id)).await?;
                     current = next;
                     version = parse_version(&current)?;
                 }
                 // only the record was: drop it
                 _ => {
                     fs::remove_file(self.record_path(id, seq)).await?;
+                    sync_parent(&self.record_path(id, seq)).await?;
                     seqs.pop();
                     seq -= 1;
                 }
@@ -608,6 +644,7 @@ impl SharedVaults {
         let current = fs::read(self.current_path(id)).await?;
         let archived = self.archive(id, state.version.epoch, &current).await?;
         fs::rename(self.next_path(id), self.current_path(id)).await?;
+        sync_parent(&self.current_path(id)).await?;
         state.archives.insert(state.version.epoch, archived);
         state
             .record_fingerprints
@@ -677,6 +714,7 @@ impl SharedVaults {
     pub async fn delete(&self, id: &str, state: &mut VaultState) -> std::io::Result<Vec<String>> {
         let dir = self.vault_dir(id);
         fs::remove_file(dir.join("meta.json")).await?;
+        sync_dir(&dir).await?;
         self.registry().vaults.remove(id);
         state.deleted = true;
         if let Err(e) = fs::remove_dir_all(&dir).await {
@@ -758,5 +796,36 @@ impl SharedVaults {
                 eprintln!("Error occured attempting to remove an identity bundle\n  e={e:?}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[actix_web::test]
+    async fn private_dirs_and_atomic_writes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("a/b/c");
+        create_private_dir(&dir).await.unwrap();
+        // again (it exists): fine, and fixes the mode
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        create_private_dir(&dir).await.unwrap();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+
+        let file = dir.join("f");
+        write_atomic(&file, b"one").await.unwrap();
+        write_atomic(&file, b"two").await.unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"two");
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert!(!dir.join(".f.tmp").exists());
+
+        remove_optional(&file).await.unwrap();
+        remove_optional(&file).await.unwrap();
+        assert!(!file.exists());
+        sync_parent(Path::new("relative")).await.unwrap();
     }
 }

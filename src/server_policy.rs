@@ -384,6 +384,7 @@ impl PolicyStorage {
         f.sync_all().await?;
         drop(f);
         fs::rename(&tmp_path, &self.path).await?;
+        crate::shared_vaults::sync_parent(&self.path).await?;
         Ok(())
     }
 

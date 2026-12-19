@@ -17,7 +17,6 @@ use actix_web::{
 };
 use std::{
     collections::HashMap,
-    os::unix::fs::PermissionsExt,
     path::PathBuf,
     sync::{Arc, Mutex},
 };
@@ -48,12 +47,7 @@ async fn app_state(
     // holds the vaults and password hashes, so only the service account may
     // list or open it (set_permissions also fixes a directory created earlier)
     let server_data_dir = base_dir.join("server_data");
-    tokio::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&server_data_dir)
-        .await?;
-    tokio::fs::set_permissions(&server_data_dir, std::fs::Permissions::from_mode(0o700)).await?;
+    crate::shared_vaults::create_private_dir(&server_data_dir).await?;
     let shared_vaults = SharedVaults::load(&server_data_dir.join(".shared")).await?;
     let boot = BootRegistry::load(&server_data_dir.join(".boot")).await?;
     let push = Arc::new(
@@ -160,6 +154,7 @@ async fn main() -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use actix_web::{App, http::header, test, web};
+    use std::os::unix::fs::PermissionsExt;
 
     /// The auth key the frontend sends for this username and password
     /// (`passman_crypto::derive_account_keys`, as the browser runs it),

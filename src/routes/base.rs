@@ -809,11 +809,25 @@ impl ReadyToReplace {
                         "message": "Failed to replace user file with written data"
                     })))
                 }
-                Ok(()) => Ok(Replaced {
-                    _guard: inner.guard,
-                    last_modified,
-                    etag,
-                }),
+                Ok(()) => {
+                    // the new name has to be on disk before it's reported saved
+                    if let Err(e) =
+                        crate::shared_vaults::sync_parent(&inner.replace_target_path).await
+                    {
+                        eprintln!(
+                            "Error occured attempting to flush the user file's directory\n  e={e:?}"
+                        );
+                        return Err(HttpResponse::InternalServerError().json(json!({
+                            "type": "E_USER_WRITE",
+                            "message": "Failed to save user file to disk"
+                        })));
+                    }
+                    Ok(Replaced {
+                        _guard: inner.guard,
+                        last_modified,
+                        etag,
+                    })
+                }
             }
         } else {
             Err(HttpResponse::InternalServerError().json(json!({

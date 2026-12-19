@@ -17,7 +17,7 @@
 //! `server_data/.boot/machines/<machine id>.json`; nonces and requests only
 //! in memory (a restart makes waiting machines ask again).
 
-use crate::shared_vaults::{create_private_dir, write_atomic};
+use crate::shared_vaults::{create_private_dir, sync_parent, write_atomic};
 use passman_crypto::boot::{
     Attestation, MachinePolicy, ReleaseRequest, ReleaseResponse, check_request, valid_machine_id,
     verify_response,
@@ -295,7 +295,9 @@ impl BootRegistry {
                 let data = serde_json::to_vec(machine).map_err(|e| BootError::Io(e.to_string()))?;
                 write_atomic(&path, &data).await
             }
+            // (a removed machine must stay removed after a power cut)
             None => match tokio::fs::remove_file(&path).await {
+                Ok(()) => sync_parent(&path).await,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
                 other => other,
             },
