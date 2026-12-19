@@ -11,15 +11,18 @@ made at install and kept in its data directory.
 
 | What                         | Where                                                                                  |
 | ---------------------------- | -------------------------------------------------------------------------------------- |
-| releases (root-owned)        | `/opt/passman-ts-rs/releases/<commit>-<time>/`, with `production` and `staging` links   |
-| data (each env's own user)   | `/var/lib/passman-ts-rs[-staging]/versions/<time>-<release>/`, `current` links to one   |
+| releases (root-owned)        | `/opt/passman-ts-rs/releases/<commit>-<time>/`                                          |
+| what runs                    | `/opt/passman-ts-rs/live/<env>` → `deployments/<id>/` (`release` and `data` links)      |
+| data (each env's own user)   | `/var/lib/passman-ts-rs[-staging]/versions/<time>-<release>/`                           |
 | config of the tool           | `/etc/passman-ts-rs/deploy.json` (root, 0600)                                           |
 | backups                      | `/var/backups/passman-ts-rs/<env>/<env>-<time>.tar.zst` (root, 0700)                    |
 | units                        | `passman-ts-rs.service`, `passman-ts-rs-staging.service`, `passman-ts-rs-backup.timer` |
 | nginx                        | `/etc/nginx/conf.d/passman-ts-rs[-staging].conf`                                        |
-| the tool                     | `/usr/local/sbin/passman-deploy` (→ `/usr/local/lib/passman-ts-rs/`)                    |
+| the tool                     | `/usr/local/sbin/passman-deploy` (→ `/usr/local/lib/passman-ts-rs/<commit>-<time>/`)    |
 
 A data directory holds `config.json`, `policies.json` and `server_data/`.
+The units run `live/<env>/release/bin/passman_ts_rs` on `live/<env>/data`,
+so one link says both what release an environment runs and on which data.
 
 ## Hardening
 
@@ -48,7 +51,8 @@ A data directory holds `config.json`, `policies.json` and `server_data/`.
   requests, to the journal.
 - **Backups.** Every deploy, promote, rollback, restore and seed makes a new
   data version from a copy of the current one, so earlier data is kept as
-  it was (the last 10 for production, 5 for staging). A timer also archives
+  it was (the last 10 for production, 5 for staging; see "Data is never
+  lost" for which ones are dropped). A timer also archives
   each environment's data daily at about 03:30 (30 kept for production, 7
   for staging). A shared vault change writes several files, so a copy is
   only taken with the service stopped: it's down for the few seconds that
@@ -125,11 +129,10 @@ sudo passman-deploy promote
 
 `deploy` and `promote` stop the service, copy its data into a new version,
 switch to the release and wait up to 30 seconds for it to answer (as that
-release); if it doesn't, or anything else goes wrong (Ctrl-C included), they
-switch back to exactly the previous release and data (the failed run's data
-is kept as `<version>.failed`) and say why (from the journal). A run that's
-killed outright is noticed, and squared up with what's running, by the next
-one. One `passman-deploy` runs at a time (the backup timer included).
+release); if it doesn't, or anything else goes wrong (Ctrl-C or SIGTERM
+included), they switch back to exactly the previous release and data (the
+failed run's data is kept as `<version>.failed`) and say why (from the
+journal). One `passman-deploy` runs at a time (the backup timer included).
 
 - `sudo passman-deploy status`: what runs where, earlier releases, backups.
 - `sudo passman-deploy rollback production`: the previous release, with
@@ -144,12 +147,57 @@ one. One `passman-deploy` runs at a time (the backup timer included).
   way.
 - `sudo passman-deploy backup [ENV…]`: archive now (what the timer runs).
 - `sudo passman-deploy restore ENV ARCHIVE`: runs `ENV` (on its current
-  release) with the data from a backup archive. The data before is kept:
-  `rollback ENV --data` goes back to it.
+  release) with the data from a backup archive. The data before is kept
+  (`rollback ENV --data` goes back to a copy of it).
 
-When `deploy/` changes (the tool or its templates), run `install` from the
-new release (`sudo $B/deploy/passman-deploy install`) to update the tool,
-units and nginx configuration; it restarts the services and checks they
-answer. If any of that fails, it puts the previous installation back. It
-won't change a deployed environment's `unit` or `user` (that would start it
-on new, empty data).
+## Updating passman-deploy
+
+Each release carries its own copy of the tool and templates (`deploy/`).
+`deploy` doesn't change the installed tool, units or nginx configuration (they
+serve both environments); it says when the release's differ, and
+
+```sh
+sudo /opt/passman-ts-rs/releases/<release>/deploy/passman-deploy install
+```
+
+(from the root-owned copy of the release) puts them in place: the tool goes
+into a new directory and `/usr/local/sbin/passman-deploy` is switched to it
+in one rename, then the units and nginx configuration are rewritten and the
+deployed services restarted and checked. If any of that fails, the previous
+installation is put back. Template changes (to the units or nginx) reach
+production at that point, not through staging, so try them on staging's
+`install` output (`systemctl cat`, `nginx -T`) first. `install` won't change
+a deployed environment's `unit` or `user` (that would start it on new, empty
+data). Add `--config deploy/deploy.json` to change the configuration.
+
+## Interruptions and power cuts
+
+Every change the tool makes is written to a temporary name, flushed to disk
+and renamed into place (and the directory flushed), and what runs is one link
+per environment, so a run that's killed, or a power cut, leaves each
+environment on either what it ran before or what it was switching to, each a
+complete release and complete data. systemd starts the enabled services at
+boot as usual. A switch is recorded in `state.json` before it starts, so the
+next `deploy`, `promote`, `rollback`, `restore`, `seed-staging` or `install`
+finishes it (if it switched and the release answers) or undoes it. Those, and
+`backup` (the daily timer's included), start any service a run stopped and
+didn't start again (a copy for a deploy, promote, seed or backup stops one for
+a few seconds); `status` shows when either is needed. An interrupted
+`install` has to be run again before anything else runs (the backup timer
+included). SIGTERM and SIGHUP are handled like Ctrl-C.
+
+The server writes the same way: a file is written under a temporary name,
+fsynced and renamed, and the directory fsynced, before a request is answered
+as done; a shared vault change that spans several files is ordered so the
+server finishes or undoes it when it next loads the vault.
+
+## Data is never lost
+
+The tool deletes a data version only when its content was carried into a
+newer one (a deploy, promote or plain rollback copies the live data, with the
+service stopped, and runs on the copy), and only beyond the last
+`keepDataVersions`. A version that was left behind instead, by `rollback
+--data`, `restore`, `seed-staging` or a failed switch, may hold changes the
+live data doesn't, so it's kept until you remove it by hand; `status` lists
+them. Backup archives beyond `keepBackups` are deleted (the data in them is
+in the data versions, or in newer archives).

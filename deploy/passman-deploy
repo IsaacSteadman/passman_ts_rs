@@ -17,8 +17,10 @@ behind nginx, each with its own system user and data directory. Run as root.
 BUNDLE is a directory made by scripts/release.sh. Every deploy stops the
 service, copies its data into a new version (the old one is kept, as PassManJs
 deployments keep theirs), switches to the release and checks it answers; if
-anything goes wrong, it goes back to exactly what ran before. See
-deploy/README.md.
+anything goes wrong, it goes back to exactly what ran before. A switch is one
+rename, made after what it switches to is on disk, so a run that's killed (or
+a power cut) leaves either the old state or the new one, and the next run
+finishes or undoes it. See deploy/README.md.
 """
 
 import argparse
@@ -40,8 +42,11 @@ from pathlib import Path
 
 OPT = Path("/opt/passman-ts-rs")
 RELEASES = OPT / "releases"
+DEPLOYMENTS = OPT / "deployments"
+LIVE = OPT / "live"
 STATE_FILE = OPT / "state.json"
 LOCK_FILE = OPT / ".lock"
+INSTALLING = OPT / ".installing"
 ETC = Path("/etc/passman-ts-rs")
 CONFIG_FILE = ETC / "deploy.json"
 LIB = Path("/usr/local/lib/passman-ts-rs")
@@ -197,17 +202,73 @@ def state_dir(c):
     return Path("/var/lib") / c["unit"]
 
 
-def release_link(env):
-    return OPT / env
+# ── Layout ───────────────────────────────────────────────────────────────────
+#
+# What an environment runs is one link, /opt/passman-ts-rs/live/<env>, to a
+# deployment: a directory holding two links, `release` (to releases/<id>) and
+# `data` (to /var/lib/<unit>/versions/<id>). The unit runs whatever it points
+# at, so switching both is one rename: whenever a run is interrupted (killed,
+# or the power cut), the environment is either on what it ran before or on the
+# new pair, never a mix. Everything a switch points at is flushed to disk
+# before the switch, and every rename is flushed after it.
+#
+# state.json keeps each environment's deployments (for rollbacks), which data
+# versions were carried into a newer one (only those are ever deleted), and,
+# while a switch is under way, what it's switching from and to ("pending"),
+# so the next run can finish or undo an interrupted one.
+
+
+def live_link(env):
+    return LIVE / env
+
+
+def deployment(env):
+    link = live_link(env)
+    return LIVE / os.readlink(link) if link.is_symlink() else None
+
+
+def link_name(link):
+    return os.readlink(link).rstrip("/").split("/")[-1] if link.is_symlink() else None
+
+
+def live(env, c):
+    """What `env` runs: (release, data version), either None if not set."""
+    d = deployment(env)
+    if d is None:
+        return None, None
+    return link_name(d / "release"), link_name(d / "data")
+
+
+def live_data(env, c):
+    data = live(env, c)[1]
+    return None if data is None else state_dir(c) / "versions" / data
+
+
+def set_live(env, c, release, data):
+    """Switches `env` to `release` and data version `data` with one rename."""
+    name = f"{env}-{now_id()}-{secrets.token_hex(3)}"
+    tmp = DEPLOYMENTS / f".{name}.tmp"
+    remove(tmp)
+    tmp.mkdir()
+    if release is not None:
+        os.symlink(f"../../releases/{release}", tmp / "release")
+    if data is not None:
+        os.symlink(state_dir(c) / "versions" / data, tmp / "data")
+    sync_dir(tmp)
+    os.replace(tmp, DEPLOYMENTS / name)
+    sync_dir(DEPLOYMENTS)
+    point(live_link(env), f"../deployments/{name}")
+
+
+def old_layout(env, c):
+    """(release, data) as passman-deploy 0d453c8 and earlier kept them: links
+    /opt/passman-ts-rs/<env> and /var/lib/<unit>/current."""
+    link, current_data = OPT / env, state_dir(c) / "current"
+    release = link_name(link) if link.is_symlink() and os.readlink(link).startswith("releases/") else None
+    return release, link_name(current_data)
 
 
 # ── State ────────────────────────────────────────────────────────────────────
-#
-# The links are the truth about what runs: /opt/passman-ts-rs/<env> (the
-# release) and /var/lib/<unit>/current (the data version). state.json keeps
-# each environment's deployments (for rollbacks) and, while a switch is under
-# way, what it's switching to ("pending"), so a run that was killed is
-# noticed and squared with the links by the next one.
 
 
 def load_state():
@@ -215,6 +276,12 @@ def load_state():
     for env in ENVS:
         state.setdefault(env, [])
     state.setdefault("pending", None)
+    # environments a run stopped (for a copy) and hasn't started again yet
+    state.setdefault("stopped", [])
+    # per environment, data versions whose content was carried into a newer one
+    state.setdefault("superseded", {})
+    for env in ENVS:
+        state["superseded"].setdefault(env, [])
     return state
 
 
@@ -231,39 +298,42 @@ def record(state, env, c, release, data, action):
     del state[env][: -max(2, c["keepDataVersions"])]
 
 
-def live(env, c):
-    """What `env` runs: (release, data version), either None if not set."""
-    link = release_link(env)
-    release = os.readlink(link).split("/")[-1] if link.is_symlink() else None
-    data = state_dir(c) / "current"
-    return release, (os.readlink(data).split("/")[-1] if data.is_symlink() else None)
-
-
-def set_live(env, c, release, data):
-    if release is None:
-        remove(release_link(env))
-    else:
-        point(release_link(env), f"releases/{release}")
-    if data is None:
-        remove(state_dir(c) / "current")
-    else:
-        point(state_dir(c) / "current", f"versions/{data}")
+def is_active(unit):
+    return run("systemctl", "is-active", "--quiet", unit, check=False).returncode == 0
 
 
 def reconcile(state, envs):
-    """Squares the state with the links, after a run that was killed."""
+    """Squares things up after a run that was interrupted: finishes or undoes
+    its switch, and starts what it left stopped."""
     pending = state.get("pending")
     if pending:
         env, c = pending["env"], envs[pending["env"]]
         now = list(live(env, c))
+        after = [pending["release"], pending["data"]]
         before = [pending["before"]["release"], pending["before"]["data"]]
-        if now == [pending["release"], pending["data"]]:
-            warn(f"an earlier run was stopped after switching {env} to {pending['release']}: "
-                 "check it with passman-deploy status")
-        elif now != before:
-            warn(f"an earlier run was stopped while switching {env}: it's on release "
-                 f"{now[0]} with data {now[1]}")
-        state["pending"] = None
+        if now == after and not pending.get("reverting"):
+            warn(f"an earlier run was interrupted after switching {env} to {after[0]}: finishing that")
+            unit = f"{c['unit']}.service"
+            if not is_active(unit):
+                run("systemctl", "start", unit, check=False)
+            if healthy(c, after[0]):
+                finish(env, c, state)
+            else:
+                go_back(env, c, state, "it doesn't answer", then_fail=False)
+        elif now == after:
+            warn(f"an earlier run was interrupted while taking {env} off {after[0]}: finishing that")
+            go_back(env, c, state, "it had failed", then_fail=False)
+        else:
+            if now != before:
+                warn(f"{env} runs release {now[0]} with data {now[1]}, which an interrupted run "
+                     "switched neither from nor to")
+            elif pending.get("created") and not pending.get("reverting"):
+                # copied for a switch that never happened: nothing ran on it
+                remove(state_dir(c) / "versions" / pending["data"])
+            state["pending"] = None
+            save_state(state)
+            start_if_stopped(env, c)
+    restart_stopped(state, envs)
     for env, c in envs.items():
         release, data = live(env, c)
         last = current(state, env)
@@ -272,8 +342,31 @@ def reconcile(state, envs):
     save_state(state)
 
 
+def restart_stopped(state, envs):
+    """Starts the services an interrupted run stopped to copy their data."""
+    for env in list(state["stopped"]):
+        warn(f"an earlier run stopped {env} to copy its data and was interrupted")
+        start_if_stopped(env, envs[env])
+    if state["stopped"]:
+        state["stopped"] = []
+        save_state(state)
+
+
+def start_if_stopped(env, c):
+    unit = f"{c['unit']}.service"
+    release = live(env, c)[0]
+    if release is not None and not is_active(unit):
+        say(f"{env}: starting {unit} again")
+        run("systemctl", "start", unit, check=False)
+        if not healthy(c, release):
+            warn(f"{env} isn't answering: see journalctl -u {unit}")
+
+
 class Lock:
     """One passman-deploy at a time (the backup timer included)."""
+
+    def __init__(self, installing=False):
+        self.installing = installing
 
     def __enter__(self):
         if not LOCK_FILE.exists():
@@ -284,45 +377,84 @@ class Lock:
         except BlockingIOError:
             say("waiting for another passman-deploy to finish…")
             fcntl.flock(self.fd, fcntl.LOCK_EX)
+        if INSTALLING.exists() and not self.installing:
+            os.close(self.fd)
+            raise Fail("an install was interrupted: run `passman-deploy install` again first")
         return self
 
     def __exit__(self, *exc):
         os.close(self.fd)
 
 
+QUIT_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+
+def interrupted(signum, frame):
+    # handled like Ctrl-C: whatever was under way is put back
+    raise KeyboardInterrupt(signal.Signals(signum).name)
+
+
 @contextlib.contextmanager
 def uninterrupted():
-    """Ctrl-C waits until the block ends (for putting things back)."""
-    previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    """Ctrl-C (and SIGTERM, SIGHUP) wait until the block ends (for putting
+    things back)."""
+    previous = {s: signal.signal(s, signal.SIG_IGN) for s in QUIT_SIGNALS}
     try:
         yield
     finally:
-        signal.signal(signal.SIGINT, previous)
+        for s, handler in previous.items():
+            signal.signal(s, handler)
 
 
 # ── Files ────────────────────────────────────────────────────────────────────
 
 
+def sync_dir(path):
+    """Flushes a directory's entries to disk (a name renamed into or out of
+    it, a link or directory made in it): fsyncing a file doesn't cover them."""
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def flush(path):
+    """Flushes everything written on `path`'s filesystem to disk: a copied
+    tree is complete on disk before anything is switched to it."""
+    run("sync", "--file-system", path)
+
+
 def write_file(path, text, mode, owner=None):
     path = Path(path)
     tmp = path.with_name(f".{path.name}.tmp")
+    data = memoryview(text.encode() if isinstance(text, str) else text)
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
     try:
         os.fchmod(fd, mode)
         if owner is not None:
             shutil.chown(tmp, owner, owner)
-        os.write(fd, text.encode() if isinstance(text, str) else text)
+        while data:
+            data = data[os.write(fd, data):]
         os.fsync(fd)
     finally:
         os.close(fd)
     os.replace(tmp, path)
+    sync_dir(path.parent)
 
 
 def make_dir(path, mode, owner="root"):
     path = Path(path)
+    made = []
+    p = path
+    while not p.exists():
+        made.append(p)
+        p = p.parent
     path.mkdir(parents=True, exist_ok=True)
     os.chmod(path, mode)
     shutil.chown(path, owner, owner)
+    for p in reversed(made):
+        sync_dir(p.parent)
 
 
 def remove(path):
@@ -332,6 +464,9 @@ def remove(path):
         path.unlink()
     elif path.exists():
         shutil.rmtree(path)
+    else:
+        return
+    sync_dir(path.parent)
 
 
 def point(link, target):
@@ -341,6 +476,24 @@ def point(link, target):
     remove(tmp)
     os.symlink(target, tmp)
     os.replace(tmp, link)
+    sync_dir(link.parent)
+
+
+def unused_name(directory, name, suffix=""):
+    """`name`, or `name.2`, `name.3`…: whichever isn't taken in `directory`
+    (an interrupted run may have used it within the same second)."""
+    n, candidate = 1, name
+    while (Path(directory) / f"{candidate}{suffix}").exists():
+        n += 1
+        candidate = f"{name}.{n}"
+    return f"{candidate}{suffix}"
+
+
+def put_in_place(tmp, final):
+    """Renames a finished `tmp` (a file or tree) to `final`, once it's on disk."""
+    flush(tmp)
+    os.replace(tmp, final)
+    sync_dir(Path(final).parent)
 
 
 def size_of(path):
@@ -391,8 +544,12 @@ def render(template, values):
     return text
 
 
+def tool_dir():
+    return Path(__file__).resolve().parent
+
+
 def templates_dir():
-    return Path(__file__).resolve().parent / "templates"
+    return tool_dir() / "templates"
 
 
 # ── Units and nginx ──────────────────────────────────────────────────────────
@@ -421,7 +578,7 @@ def unit_values(env, c, envs):
         "USER": c["user"],
         "PORT": c["port"],
         "DOMAIN": c["domain"],
-        "RELEASE": release_link(env),
+        "LIVE": live_link(env),
         "STATE_DIR": state_dir(c),
         "OTHER_STATE_DIR": state_dir(other),
         "BACKUPS": BACKUPS,
@@ -476,14 +633,15 @@ def install_nginx(envs):
             raise Fail(f"nginx -t failed:\n{test.stdout}")
         run("systemctl", "reload", "nginx")
     except BaseException as e:
-        for path, content in previous.items():
-            if content is None:
-                remove(path)
-            else:
-                write_file(path, content, 0o644)
-        restored = (run("nginx", "-t", check=False, capture=True).returncode == 0
-                    and run("systemctl", "reload", "nginx", check=False).returncode == 0)
-        raise Fail(f"{e}\nnginx's previous configuration was put back"
+        with uninterrupted():
+            for path, content in previous.items():
+                if content is None:
+                    remove(path)
+                else:
+                    write_file(path, content, 0o644)
+            restored = (run("nginx", "-t", check=False, capture=True).returncode == 0
+                        and run("systemctl", "reload", "nginx", check=False).returncode == 0)
+        raise Fail(f"{e}; nginx's previous configuration was put back"
                    + ("" if restored else ", but it doesn't load either: check nginx -t")) from e
     for site in written:
         say(f"nginx serves {site}")
@@ -497,7 +655,7 @@ def install_units(envs):
             render(t / "passman-ts-rs.service.in", unit_values(env, c, envs)),
             0o644,
         )
-    values = {"SBIN": SBIN_LINK, "BACKUPS": BACKUPS}
+    values = {"SBIN": SBIN_LINK, "BACKUPS": BACKUPS, "OPT": OPT}
     for suffix in ("service", "timer"):
         write_file(
             SYSTEMD_DIR / f"{BACKUP_UNIT}.{suffix}",
@@ -520,18 +678,22 @@ def initial_config(c):
 
 
 def ensure_data(env, c):
-    """The data directory, and a first data version with a new config.json
-    (a random server access password) and an empty policies.json."""
+    """The data directory, and (if `env` has no deployment yet) a first data
+    version with a new config.json (a random server access password) and an
+    empty policies.json."""
     base = state_dir(c)
     make_dir(base, 0o700, c["user"])
     make_dir(base / "versions", 0o700, c["user"])
-    if (base / "current").is_symlink():
+    if live_link(env).is_symlink():
         return
-    version = base / "versions" / f"{now_id()}-initial"
-    make_dir(version, 0o700, c["user"])
-    write_file(version / "config.json", initial_config(c), 0o600, c["user"])
-    write_file(version / "policies.json", "{}\n", 0o600, c["user"])
-    point(base / "current", f"versions/{version.name}")
+    name = unused_name(base / "versions", f"{now_id()}-initial")
+    tmp = base / "versions" / f".{name}.tmp"
+    remove(tmp)
+    make_dir(tmp, 0o700, c["user"])
+    write_file(tmp / "config.json", initial_config(c), 0o600, c["user"])
+    write_file(tmp / "policies.json", "{}\n", 0o600, c["user"])
+    put_in_place(tmp, base / "versions" / name)
+    set_live(env, c, None, name)
     say(f"{env}: new data directory with a random server access password "
         f"(passman-deploy show-password {env})")
 
@@ -544,37 +706,47 @@ def copy_version(c, source, name):
     remove(tmp)
     try:
         run("cp", "-a", "--reflink=auto", versions / source, tmp)
-        os.replace(tmp, versions / name)
+        put_in_place(tmp, versions / name)
     finally:
         remove(tmp)
 
 
 @contextlib.contextmanager
-def quiesced(env, c):
+def quiesced(env, c, state):
     """`env`'s live data directory, with the service stopped (if it was
     running) until the block ends: a shared vault change writes several
     files, so a copy of a running server's data may be one that never
     existed. Stopping takes a few seconds at most."""
-    data = state_dir(c) / "current"
-    if not data.is_symlink():
+    data = live_data(env, c)
+    if data is None:
         yield None
         return
     unit = f"{c['unit']}.service"
-    active = run("systemctl", "is-active", "--quiet", unit, check=False).returncode == 0
+    active = is_active(unit)
     if active:
+        # (so a run killed meanwhile is followed by starting it again)
+        state["stopped"] = sorted(set(state["stopped"]) | {env})
+        save_state(state)
         run("systemctl", "stop", unit)
     try:
-        yield data.resolve()
+        yield data
     finally:
         if active:
-            run("systemctl", "start", unit, check=False)
+            with uninterrupted():
+                run("systemctl", "start", unit, check=False)
+                state["stopped"] = [e for e in state["stopped"] if e != env]
+                save_state(state)
             if not healthy(c):
                 warn(f"{env} isn't answering after being stopped for a copy: see journalctl -u {unit}")
 
 
 def prune(envs, state):
-    """Drops old data versions and releases, never one that's live or in an
-    environment's deployments."""
+    """Drops old data versions, deployments and releases. A data version is
+    only ever deleted once its content was carried into a newer one (by a
+    deploy, promote or plain rollback), never one that's live, in an
+    environment's deployments, or that was left behind (by rollback --data,
+    restore, seed-staging or a failed switch): those are kept until removed
+    by hand."""
     for env, c in envs.items():
         versions = state_dir(c) / "versions"
         if not versions.exists():
@@ -582,10 +754,17 @@ def prune(envs, state):
         for leftover in versions.glob(".*.tmp"):
             remove(leftover)
         keep = {e["data"] for e in state[env]} | {live(env, c)[1]}
+        superseded = state["superseded"][env]
         names = sorted(p.name for p in versions.iterdir() if not p.name.startswith("."))
         for name in names[: max(0, len(names) - c["keepDataVersions"])]:
-            if name not in keep:
-                shutil.rmtree(versions / name)
+            if name in superseded and name not in keep:
+                remove(versions / name)
+        state["superseded"][env] = [n for n in superseded if (versions / n).exists()]
+    in_use = {deployment(env).name for env in ENVS if deployment(env) is not None}
+    if DEPLOYMENTS.exists():
+        for d in DEPLOYMENTS.iterdir():
+            if d.name not in in_use:
+                remove(d)
     keep = {e["release"] for env in ENVS for e in state[env]}
     keep |= {live(env, c)[0] for env, c in envs.items()}
     for leftover in RELEASES.glob(".*.tmp"):
@@ -595,7 +774,18 @@ def prune(envs, state):
                    key=lambda n: n.rsplit("-", 1)[-1])
     for name in names[:-3]:
         if name not in keep:
-            shutil.rmtree(RELEASES / name)
+            remove(RELEASES / name)
+    save_state(state)
+
+
+def kept_versions(env, c, state):
+    """Data versions left behind (not live, not carried into a newer one)."""
+    versions = state_dir(c) / "versions"
+    if not versions.exists():
+        return []
+    skip = set(state["superseded"][env]) | {e["data"] for e in state[env]} | {live(env, c)[1]}
+    return sorted(p.name for p in versions.iterdir()
+                  if not p.name.startswith(".") and p.name not in skip)
 
 
 # ── Releases ─────────────────────────────────────────────────────────────────
@@ -622,14 +812,24 @@ def check_bundle(bundle):
 def add_release(bundle):
     bundle, commit = check_bundle(bundle)
     check_space(RELEASES, size_of(bundle))
-    release = f"{commit}-{now_id()}"
+    release = unused_name(RELEASES, f"{commit}-{now_id()}")
     tmp = RELEASES / f".{release}.tmp"
     try:
         copy_tree(bundle, tmp)
-        os.replace(tmp, RELEASES / release)
+        put_in_place(tmp, RELEASES / release)
     finally:
         remove(tmp)
     return release
+
+
+def tool_files(directory):
+    """passman-deploy and its templates in `directory`, for comparing."""
+    directory = Path(directory)
+    files = {"passman-deploy": directory / "passman-deploy"}
+    templates = directory / "templates"
+    if templates.is_dir():
+        files |= {f"templates/{p.name}": p for p in templates.iterdir()}
+    return {name: p.read_bytes() for name, p in files.items() if p.is_file()}
 
 
 # ── Switching ────────────────────────────────────────────────────────────────
@@ -662,7 +862,7 @@ def healthy(c, release=None):
     deadline = time.monotonic() + HEALTH_SECS
     while time.monotonic() < deadline:
         if (
-            run("systemctl", "is-active", "--quiet", f"{c['unit']}.service", check=False).returncode == 0
+            is_active(f"{c['unit']}.service")
             and (release is None or running_release(c) == release)
             and answers(c, "/")
             and answers(c, "/push/v1/vapid")
@@ -676,52 +876,100 @@ def activate(env, envs, state, release, action, source=None, prepared=None):
     """Runs `release` on `env` with new data: a copy of the data version
     `source` (the live one by default), or `prepared` (a new version made by
     the caller). If anything goes wrong (the release doesn't come up, an
-    error, Ctrl-C), puts back exactly what ran before."""
+    error, Ctrl-C, SIGTERM), puts back exactly what ran before."""
     c = envs[env]
     unit = f"{c['unit']}.service"
     old_release, old_data = live(env, c)
-    data = prepared or f"{now_id()}-{release}"
-    state["pending"] = {"env": env, "release": release, "data": data, "action": action,
-                        "before": {"release": old_release, "data": old_data}}
+    data = prepared or unused_name(state_dir(c) / "versions", f"{now_id()}-{release}")
+    state["pending"] = {
+        "env": env, "release": release, "data": data, "action": action,
+        "before": {"release": old_release, "data": old_data},
+        # the new data is a copy of the live data (made with it stopped), so
+        # once it's live the old version is only a snapshot of the past
+        "carries": source is None and prepared is None,
+    }
     save_state(state)
-    created = False
     try:
         run("systemctl", "stop", unit)
         if prepared is None:
             copy_version(c, source or old_data, data)
-            created = True
+            state["pending"]["created"] = True
+            save_state(state)
         say(f"{env}: starting {release} with data {data}")
         set_live(env, c, release, data)
         run("systemctl", "start", unit, check=False)
         if healthy(c, release):
-            run("systemctl", "enable", "--quiet", unit)
-            record(state, env, c, release, data, action)
-            state["pending"] = None
-            save_state(state)
+            finish(env, c, state)
             return data
         reason = "it didn't come up"
-    except BaseException as e:  # Ctrl-C too
+    except BaseException as e:  # Ctrl-C and SIGTERM too
         reason = str(e) or type(e).__name__
+    go_back(env, c, state, reason)
+
+
+def finish(env, c, state):
+    """Settles the pending switch, which runs and answers."""
+    p = state["pending"]
+    run("systemctl", "enable", "--quiet", f"{c['unit']}.service")
+    record(state, env, c, p["release"], p["data"], p["action"])
+    if p.get("carries") and p["before"]["data"] and p["before"]["data"] not in state["superseded"][env]:
+        state["superseded"][env].append(p["before"]["data"])
+    state["pending"] = None
+    save_state(state)
+
+
+def go_back(env, c, state, reason, then_fail=True):
+    """Puts `env` back on what ran before the pending switch, then (unless
+    `then_fail` is False) raises Fail."""
+    p = state["pending"]
+    unit = f"{c['unit']}.service"
+    before = p["before"]
+    ok = True
     with uninterrupted():
-        warn(f"{env}: {release} failed ({reason}); going back")
+        p["reverting"] = True
+        save_state(state)
+        warn(f"{env}: {p['release']} failed ({reason}); going back")
         run("journalctl", "-u", unit, "-n", "30", "--no-pager", "-o", "cat", check=False)
         run("systemctl", "stop", unit, check=False)
-        set_live(env, c, old_release, old_data)
+        set_live(env, c, before["release"], before["data"])
         versions = state_dir(c) / "versions"
-        if created:
-            os.replace(versions / data, versions / f"{data}.failed")
-            say(f"{env}: kept that run's data as {data}.failed")
+        if (p.get("created") or p["action"] in ("restore", "seed")) and (versions / p["data"]).exists():
+            # kept (as it may have been written to), under a name that says why
+            os.replace(versions / p["data"], versions / f"{p['data']}.failed")
+            sync_dir(versions)
+            say(f"{env}: kept that run's data as {p['data']}.failed")
         state["pending"] = None
         save_state(state)
-    if old_release is not None:
-        run("systemctl", "start", unit, check=False)
-        if not healthy(c, old_release):
-            raise Fail(f"{env} doesn't come up with {old_release} either: see journalctl -u {unit}")
-        say(f"{env} runs {old_release} again")
-    raise Fail(f"{env} wasn't changed")
+        if before["release"] is not None:
+            run("systemctl", "start", unit, check=False)
+            ok = healthy(c, before["release"])
+    if before["release"] is not None:
+        if not ok:
+            warn(f"{env} doesn't come up with {before['release']} either: see journalctl -u {unit}")
+        else:
+            say(f"{env} runs {before['release']} again")
+    if then_fail:
+        raise Fail(f"{env} wasn't changed")
 
 
 # ── Commands ─────────────────────────────────────────────────────────────────
+
+
+def install_tool(here):
+    """Copies this tool (and its templates) to a new directory under LIB and
+    points SBIN_LINK at it: one rename, so it's the old tool or the new one."""
+    info = (here.parent / "RELEASE").read_text() if (here.parent / "RELEASE").exists() else ""
+    match = re.search(r"^commit=([0-9a-z-]+)$", info, re.M)
+    name = f"{match.group(1) if match else 'local'}-{now_id()}-{secrets.token_hex(3)}"
+    make_dir(LIB, 0o755)
+    tmp = LIB / f".{name}.tmp"
+    try:
+        copy_tree(here, tmp, only={"passman-deploy", "templates", "README.md"})
+        put_in_place(tmp, LIB / name)
+    finally:
+        remove(tmp)
+    make_dir(SBIN_LINK.parent, 0o755)
+    point(SBIN_LINK, LIB / name / "passman-deploy")
 
 
 def cmd_install(args):
@@ -729,7 +977,7 @@ def cmd_install(args):
     make_dir(RELEASES, 0o755)
     if not LOCK_FILE.exists():
         write_file(LOCK_FILE, "", 0o600)
-    with Lock():
+    with Lock(installing=True):
         old_envs = load_config() if CONFIG_FILE.exists() else None
         if args.config:
             new_config = Path(args.config).read_text()
@@ -740,7 +988,8 @@ def cmd_install(args):
             new_config, envs = None, old_envs
         state = load_state()
         if old_envs is not None:
-            reconcile(state, old_envs)
+            if not INSTALLING.exists():
+                reconcile(state, old_envs)
             for env in ENVS:
                 o, n = old_envs[env], envs[env]
                 if state[env] and (o["unit"], o["user"]) != (n["unit"], n["user"]):
@@ -748,6 +997,8 @@ def cmd_install(args):
                                "unit or user would start it on new, empty data. Keep them, or move "
                                "the data by hand.")
 
+        # while this exists, other commands wait for an install to finish
+        write_file(INSTALLING, "", 0o600)
         # everything install writes, to put back if it fails
         files = {CONFIG_FILE, SYSUSERS_FILE,
                  SYSTEMD_DIR / f"{BACKUP_UNIT}.service", SYSTEMD_DIR / f"{BACKUP_UNIT}.timer"}
@@ -755,35 +1006,34 @@ def cmd_install(args):
             for c in cs.values():
                 files |= {SYSTEMD_DIR / f"{c['unit']}.service", Path(c["nginxConf"])}
         saved = {p: (p.read_bytes() if p.exists() else None) for p in files}
-        old_link = os.readlink(SBIN_LINK) if SBIN_LINK.is_symlink() else None
+        old_tool = os.readlink(SBIN_LINK) if SBIN_LINK.is_symlink() else None
         timer = f"{BACKUP_UNIT}.timer"
         had_timer = saved[SYSTEMD_DIR / timer] is not None
-        here = Path(__file__).resolve().parent
-        new_lib = LIB.with_name(f".{LIB.name}.new")
-        old_lib = LIB.with_name(f".{LIB.name}.old")
-        remove(old_lib)
-        had_lib = LIB.exists()
+        here = tool_dir()
+        migrated = []
         try:
             if new_config is not None:
                 make_dir(ETC, 0o755)
                 write_file(CONFIG_FILE, new_config, 0o600)
-            if here != LIB:
-                LIB.parent.mkdir(parents=True, exist_ok=True)
-                copy_tree(here, new_lib, only={"passman-deploy", "templates", "README.md"})
-                if had_lib:
-                    os.replace(LIB, old_lib)
-                os.replace(new_lib, LIB)
-            SBIN_LINK.parent.mkdir(parents=True, exist_ok=True)
-            point(SBIN_LINK, LIB / "passman-deploy")
+            if here.parent != LIB:
+                install_tool(here)
 
             lines = [f'u {c["user"]} - "Passman ({env})" - -' for env, c in envs.items()]
-            # (not every distribution has /etc/sysusers.d to begin with)
-            SYSUSERS_FILE.parent.mkdir(parents=True, exist_ok=True)
+            make_dir(SYSUSERS_FILE.parent, 0o755)
             write_file(SYSUSERS_FILE, "\n".join(lines) + "\n", 0o644)
             run("systemd-sysusers", SYSUSERS_FILE)
             make_dir(BACKUPS, 0o700)
+            make_dir(DEPLOYMENTS, 0o755)
+            make_dir(LIVE, 0o755)
             for env, c in envs.items():
                 make_dir(BACKUPS / env, 0o700)
+                old_release, old_data = old_layout(env, c)
+                if not live_link(env).is_symlink() and old_data is not None:
+                    # from the layout before live/ (its links stay until this
+                    # install has worked, for the units being put back)
+                    set_live(env, c, old_release, old_data)
+                    migrated.append(env)
+                    say(f"{env}: moved to live/{env} (release {old_release}, data {old_data})")
                 ensure_data(env, c)
 
             install_units(envs)
@@ -798,16 +1048,10 @@ def cmd_install(args):
         except BaseException as e:
             with uninterrupted():
                 warn(f"install failed ({e}); putting the previous installation back")
-                remove(new_lib)
-                if old_lib.exists():
-                    remove(LIB)
-                    os.replace(old_lib, LIB)
-                elif not had_lib:
-                    remove(LIB)
-                if old_link is None:
+                if old_tool is None:
                     remove(SBIN_LINK)
                 else:
-                    point(SBIN_LINK, old_link)
+                    point(SBIN_LINK, old_tool)
                 if not had_timer:
                     run("systemctl", "disable", "--now", timer, check=False, capture=True)
                 for path, content in saved.items():
@@ -815,16 +1059,31 @@ def cmd_install(args):
                         remove(path)
                     else:
                         write_file(path, content, 0o600 if path == CONFIG_FILE else 0o644)
+                for env in migrated:
+                    remove(live_link(env))
                 run("systemctl", "daemon-reload", check=False)
                 if shutil.which("nginx") and run("nginx", "-t", check=False, capture=True).returncode == 0:
                     run("systemctl", "reload", "nginx", check=False)
                 for env, c in (old_envs or envs).items():
-                    release = live(env, c)[0]
+                    release = live(env, c)[0] or old_layout(env, c)[0]
                     if release is not None:
                         run("systemctl", "restart", f"{c['unit']}.service", check=False)
                         say(f"{env}: {'runs ' + release if healthy(c, release) else 'NOT answering'}")
-                raise Fail("install failed; the previous installation is back") from e
-        remove(old_lib)
+                remove(INSTALLING)
+            raise Fail("install failed; the previous installation is back") from e
+
+        # it worked: drop what the old layout and older tools left
+        for env, c in envs.items():
+            if (OPT / env).is_symlink():
+                remove(OPT / env)
+            remove(state_dir(c) / "current")
+        tool = SBIN_LINK.resolve().parent
+        for entry in LIB.iterdir():
+            if entry != tool:
+                remove(entry)
+        remove(INSTALLING)
+        reconcile(state, envs)
+        prune(envs, state)
 
     # the backup service, as the timer will run it (it takes the lock)
     say("running the backup service once…")
@@ -843,6 +1102,10 @@ def cmd_deploy(args):
         prune(envs, state)
     say(f"staging runs {release} at https://{envs['staging']['domain']}; "
         "passman-deploy promote puts it on production")
+    new_tool = RELEASES / release / "deploy"
+    if tool_files(new_tool) != tool_files(SBIN_LINK.resolve().parent):
+        warn(f"this release has a different passman-deploy or templates: "
+             f"`{new_tool}/passman-deploy install` puts them in place (for both environments)")
 
 
 def cmd_promote(args):
@@ -882,33 +1145,38 @@ def cmd_rollback(args):
     say(f"{env} runs {target['release']} again")
 
 
-def backup(env, c):
+def backup(env, c, state):
     target_dir = BACKUPS / env
     for leftover in target_dir.glob(".*.tmp"):
         remove(leftover)
-    name = f"{env}-{now_id()}.tar.zst"
+    name = unused_name(target_dir, f"{env}-{now_id()}", ".tar.zst")
     tmp = target_dir / f".{name}.tmp"
     try:
-        with quiesced(env, c) as data:
+        with quiesced(env, c, state) as data:
             if data is None:
                 return None
             check_space(target_dir, size_of(data))
             run("tar", "--zstd", "-C", data, "-cf", tmp, ".")
         os.chmod(tmp, 0o600)
-        os.replace(tmp, target_dir / name)
+        put_in_place(tmp, target_dir / name)
     finally:
         remove(tmp)
     kept = sorted(target_dir.glob(f"{env}-*.tar.zst"))
     for old in kept[: max(0, len(kept) - c["keepBackups"])]:
-        old.unlink()
+        remove(old)
     return target_dir / name
 
 
 def cmd_backup(args):
     with Lock():
         envs = load_config()
+        state = load_state()
+        # (an interrupted switch is left to the next deploy, promote,
+        # rollback, restore or seed: the backup unit can't write the data
+        # directories that squaring it up may need to)
+        restart_stopped(state, envs)
         for env in args.envs or ENVS:
-            made = backup(env, envs[env])
+            made = backup(env, envs[env], state)
             say(f"{env}: {made or 'no data yet'}")
 
 
@@ -924,7 +1192,7 @@ def cmd_restore(args):
         if release is None:
             raise Fail(f"deploy something to {env} first")
         versions = state_dir(c) / "versions"
-        name = f"{now_id()}-restored"
+        name = unused_name(versions, f"{now_id()}-restored")
         tmp = versions / f".{name}.tmp"
         check_space(versions, archive.stat().st_size * 20)
         try:
@@ -940,7 +1208,7 @@ def cmd_restore(args):
                 if not path.is_symlink():
                     shutil.chown(path, c["user"], c["user"])
                     os.chmod(path, 0o700 if path.is_dir() else 0o600)
-            os.replace(tmp, versions / name)
+            put_in_place(tmp, versions / name)
         finally:
             remove(tmp)
         activate(env, envs, state, release, "restore", prepared=name)
@@ -963,14 +1231,14 @@ def cmd_seed_staging(args):
         if release is None:
             raise Fail("deploy something to staging first")
         versions = state_dir(stage) / "versions"
-        name = f"{now_id()}-seeded"
+        name = unused_name(versions, f"{now_id()}-seeded")
         tmp = versions / f".{name}.tmp"
         prod_copy = versions / f".{name}.production.tmp"
         try:
             remove(tmp)
             remove(prod_copy)
-            run("cp", "-a", (state_dir(stage) / "current").resolve(), tmp)
-            with quiesced("production", prod) as source:
+            run("cp", "-a", live_data("staging", stage), tmp)
+            with quiesced("production", prod, state) as source:
                 if source is None:
                     raise Fail("production has no data yet")
                 check_space(versions, size_of(source))
@@ -986,7 +1254,7 @@ def cmd_seed_staging(args):
                 os.replace(own_push, tmp / "server_data" / ".push")
             os.replace(prod_copy / "policies.json", tmp / "policies.json")
             run("chown", "-R", f"{stage['user']}:{stage['user']}", tmp)
-            os.replace(tmp, versions / name)
+            put_in_place(tmp, versions / name)
         finally:
             remove(tmp)
             remove(prod_copy)
@@ -998,9 +1266,14 @@ def cmd_seed_staging(args):
 def cmd_status(args):
     envs = load_config()
     state = load_state()
+    if INSTALLING.exists():
+        warn("an install was interrupted: run `passman-deploy install` again")
     if state["pending"]:
-        warn(f"a run was stopped while switching {state['pending']['env']}; "
-             "the next deploy, promote or rollback squares that up")
+        warn(f"a run was interrupted while switching {state['pending']['env']}; "
+             "the next deploy, promote, rollback, restore or seed squares that up")
+    for env in state["stopped"]:
+        warn(f"a run stopped {env} and was interrupted; the next deploy, promote, rollback, "
+             "restore, seed or backup starts it again")
     for env, c in envs.items():
         release, data = live(env, c)
         unit = f"{c['unit']}.service"
@@ -1017,16 +1290,24 @@ def cmd_status(args):
                 warn(f"{env} still runs {running}: restart {unit}")
         entry = current(state, env)
         if entry and (entry["release"], entry["data"]) != (release, data):
-            warn(f"{env}'s recorded deployment differs from its links (squared up by the next run)")
-        say(f"  {len(backups)} backup{'' if len(backups) == 1 else 's'}" + (f", latest {backups[-1].name}" if backups else ""))
+            warn(f"{env}'s recorded deployment differs from what runs (squared up by the next run)")
+        say(f"  {len(backups)} backup{'' if len(backups) == 1 else 's'}"
+            + (f", latest {backups[-1].name}" if backups else ""))
         for older in reversed(state[env][:-1]):
             say(f"  before: {older['release']} ({older['action']} {older['time']}), data {older['data']}")
+        kept = kept_versions(env, c, state)
+        if kept:
+            say(f"  data versions left behind, kept until removed by hand from "
+                f"{state_dir(c) / 'versions'}: {', '.join(kept)}")
+    say(f"tool: {SBIN_LINK.resolve().parent if SBIN_LINK.exists() else 'not installed'}")
 
 
 def cmd_show_password(args):
-    c = load_config()[args.env]
-    config = json.loads((state_dir(c) / "current" / "config.json").read_text())
-    print(config["ServerAccessPassword"])
+    envs = load_config()
+    data = live_data(args.env, envs[args.env])
+    if data is None:
+        raise Fail(f"{args.env} has no data yet")
+    print(json.loads((data / "config.json").read_text())["ServerAccessPassword"])
 
 
 def main():
@@ -1065,11 +1346,16 @@ def main():
         print("passman-deploy must run as root (sudo)", file=sys.stderr)
         return 1
     os.umask(0o022)
+    for s in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s, interrupted)
     try:
         args.func(args)
     except Fail as e:
         print(f"passman-deploy: {e}", file=sys.stderr)
         return 1
+    except KeyboardInterrupt as e:
+        print(f"passman-deploy: interrupted ({e or 'SIGINT'})", file=sys.stderr)
+        return 130
     return 0
 
 

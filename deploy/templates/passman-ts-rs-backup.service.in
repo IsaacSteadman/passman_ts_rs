@@ -17,7 +17,8 @@ UMask=0077
 CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SYS_ADMIN
 NoNewPrivileges=yes
 ProtectSystem=strict
-ReadWritePaths=@@BACKUPS@@
+# (and its own state, which says which service it stopped)
+ReadWritePaths=@@BACKUPS@@ @@OPT@@
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes

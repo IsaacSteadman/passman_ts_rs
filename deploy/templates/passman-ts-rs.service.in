@@ -10,11 +10,12 @@ Wants=network-online.target
 Type=exec
 User=@@USER@@
 Group=@@USER@@
-# the release passman-deploy switched to, and a copy of the data made for it
-ExecStart=@@RELEASE@@/bin/passman_ts_rs
+# @@LIVE@@ is the deployment passman-deploy switched to: the release, and
+# a copy of the data made for it (under @@STATE_DIR@@/versions)
+ExecStart=@@LIVE@@/release/bin/passman_ts_rs
 Environment=PORT=@@PORT@@
-Environment=PASSMAN_DATA_DIR=@@STATE_DIR@@/current
-Environment=PASSMAN_DIST_DIR=@@RELEASE@@/dist
+Environment=PASSMAN_DATA_DIR=@@LIVE@@/data
+Environment=PASSMAN_DIST_DIR=@@LIVE@@/release/dist
 StateDirectory=@@UNIT@@
 StateDirectoryMode=0700
 WorkingDirectory=@@STATE_DIR@@
