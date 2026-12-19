@@ -39,6 +39,7 @@ class Reply(private val id: Int, private val proxy: JavaScriptReplyProxy) {
  */
 class Bridge(private val host: PageHost) : WebViewCompat.WebMessageListener {
     private val background = Executors.newCachedThreadPool()
+    private val direct = DirectBoot(host)
 
     override fun onPostMessage(
         view: WebView,
@@ -68,6 +69,10 @@ class Bridge(private val host: PageHost) : WebViewCompat.WebMessageListener {
     private fun handle(method: String, params: JSONObject, reply: Reply) {
         val settings = ServerSettings(host)
         when (method) {
+            "bootInterfaces" -> inBackground(reply) { direct.interfaces() }
+            "bootBegin" -> inBackground(reply) { direct.begin(params) }
+            "bootAnswer" -> inBackground(reply) { direct.answer(params); null }
+            "bootClose" -> inBackground(reply) { direct.close(params.getString("nonce")); null }
             "config" -> reply.ok(
                 JSONObject().put("server", settings.origin).put("pinnedKey", settings.pinnedKey ?: JSONObject.NULL),
             )

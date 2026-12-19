@@ -1,5 +1,7 @@
 pub mod archive;
 pub mod boot;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod direct;
 pub mod keys;
 pub mod push;
 pub mod sharing;

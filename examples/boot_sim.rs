@@ -212,7 +212,7 @@ async fn boot(args: &Args) -> anyhow::Result<bool> {
         let new = hex(&passman_crypto::keys::symmetric_key_id(old.as_bytes()));
         state.pcrs.insert(index, format!("{new}{new}"));
     }
-    let server = option(args, "server")?.trim_end_matches('/').to_string();
+
     let vk = std::fs::read(option(args, "vk")?).context("--vk: the release key's public key")?;
     let key_ids: Vec<[u8; 16]> = option(args, "key-id")?
         .split(',')
@@ -223,6 +223,28 @@ async fn boot(args: &Args) -> anyhow::Result<bool> {
         })
         .collect::<anyhow::Result<_>>()?;
     let dk = b64_decode_pub(&state.dk)?;
+    if let Some(addr) = args.options.get("listen") {
+        let listener = passman_crypto::direct::listen(addr.parse()?)?;
+        eprintln!("listening {}", listener.local_addr()?);
+        let tpm = tpm_of(&state, 5000)?;
+        let keys = passman_crypto::direct::exchange(listener.accept()?.0, &vk, |nonce| {
+            passman_crypto::boot::sim::request(
+                &tpm,
+                &dk,
+                &state.machine_id,
+                nonce,
+                &QUOTED,
+                &key_ids,
+            )
+        })?;
+        let keys: Vec<Value> = keys
+            .iter()
+            .map(|(id, key)| json!({"keyId":hex(id),"key":hex(key)}))
+            .collect();
+        println!("{}", json!({"status":"approved","keys":keys}));
+        return Ok(true);
+    }
+    let server = option(args, "server")?.trim_end_matches('/').to_string();
     let client = http_client();
 
     // ask for the key, and ask again whenever the server has lost the

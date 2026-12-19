@@ -1,3 +1,4 @@
+import { directBoot } from "./directBoot";
 import { archive_open } from "passman_crypto";
 import { download } from "./dialog";
 import { callNative, nativeBridge } from "./nativeApp";
@@ -176,6 +177,8 @@ export function initOfflineBackup() {
           const row = document.createElement("p");
           row.textContent = "Enrolled machine · " + machine.policy.machineId;
           display.append(row);
+          if (nativeBridge())
+            display.append(directBoot(machine, vault.tables, snapshot.created));
         }
       }
       source = undefined;
@@ -183,7 +186,7 @@ export function initOfflineBackup() {
       form.hidden = true;
       view.replaceChildren(display);
       status.textContent =
-        "Read-only backup. Closes after five minutes or when you leave the app. Boot approval requires a live server.";
+        "Read-only backup. Closes after five minutes or when you leave the app. Direct boot approval is available in the Android app.";
       timer = window.setTimeout(lock, 300000);
     } catch (e) {
       status.textContent = String(e);

@@ -283,3 +283,66 @@ runs through enrolling, approving, a PCR change and denying with it.
   signature over the whole request, the ML-KEM-768 key exchange and VK's
   ML-DSA-65 signature are what protect against a quantum attacker; DK is
   sealed to the same PCRs the quote covers.
+
+## Direct Android recovery
+
+A full personal backup can approve a boot without a live server. It must
+contain the machine enrollment and the requested symmetric keys in the same
+vault. Keep a fresh encrypted copy after changing either. Use a trusted
+Android device with the independently verified app. On first launch choose
+offline recovery, open the personal copy, and expand the machine. Connect
+the phone via USB Ethernet or another private link and choose its interface.
+
+The machine listens on **TCP 49372**. Enter a local IP or an Ethernet MAC.
+The MAC shortcut assumes that the boot image configures the interface with
+modified EUI-64 link-local addressing (Linux addr_gen_mode 0). For stable
+privacy addresses, enter the actual IPv6 address without the scope suffix.
+The app applies the selected interface's scope. The address locates the
+machine. Its enrolled device key, TPM signature and PCR policy authenticate
+the request. If Android does not configure the adapter or Wi-Fi isolates
+clients, use a relay.
+
+For example, on a trusted workstation with phone-facing address
+192.168.1.10, forward to the target on the SSH host's eth0 interface.
+
+```sh
+ssh -N -o ExitOnForwardFailure=yes -L '192.168.1.10:49372:[fe80::211:22ff:fe33:4455%eth0]:49372' user@relay
+```
+
+Restrict the forwarding listener to the phone on a private network. Enter
+192.168.1.10 in the app. Close the tunnel after use. The relay can observe
+machine metadata or deny service. Only the requesting machine can open the
+answer. Confirm the target on its console and check the backup date before
+approving. Offline copies cannot learn later revocations or update the
+server audit. There is no 72-hour boot limit for direct recovery. A single
+exchange expires after two minutes and a new attempt requires a new quote.
+
+### Boot image integration
+
+`passman_crypto::direct::listen` accepts only scoped IPv6 link-local or
+loopback binds. Enable it deliberately in a signed boot image. Accept one
+connection at a time and call `direct::exchange` with the pinned release
+public key and a callback which generates a fresh one-time secret, obtains
+a real TPM quote and signs the corresponding ReleaseRequest with DK. See
+`boot::client` and `examples/boot_sim.rs`. Retry failed exchanges with a
+new connection, rate-limit failures and close the listener on unlock.
+Do not log keys. The simulator uses a software TPM and prints the result
+for testing. Never use it as the real unlock program.
+
+1. Android sends ASCII `PMB1` and 32 random bytes.
+2. The machine replies with a big-endian u32 byte count and UTF-8 JSON
+   ReleaseRequest for those bytes. Both JSON frames are limited to 64 KiB.
+3. Android checks the nonce, machine, device signature, quote, key list,
+   and an exact approved PCR set. It warns if the TPM clock is unsafe. After explicit confirmation
+   it sends a similarly framed ReleaseResponse, as in online approval.
+4. The machine checks the signature, decrypts and checks key IDs, then
+   returns ASCII `OK`. The acknowledgement is informational only. Verify
+   actual startup on the console.
+
+Retry binding after EADDRNOTAVAIL while the cable is absent or the address
+is tentative. Rebind on carrier changes. A peer can request a quote before
+proving identity, observe PCRs, and occupy a slot. Restrict access to a
+trusted link and rate-limit new attempts. Cancel obsolete attempts before
+accepting a replacement. Keep the phone awake. A VPN blocking local traffic
+or an Android kernel without an adapter driver or a usable route may require
+a relay. Test the planned phone and physical adapter before relying on them.

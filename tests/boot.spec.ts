@@ -1,3 +1,5 @@
+import {once} from "node:events";
+import {Socket} from "node:net";
 import { test, expect, type Page, type Response } from "@playwright/test";
 import { execFile, spawn } from "node:child_process";
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
@@ -294,6 +296,73 @@ test.describe("Boot key release", () => {
     expect(await readFile(await (await restored).path())).toEqual(
       await readFile(vk),
     );
+    // Same portable backup, no server session. Substitute only the Android
+    // transport, using the real Rust listener, WASM and approval UI.
+    const offline = await page.context().newPage();
+    await offline.goto(START);
+    await offline.waitForLoadState("networkidle");
+    const child = spawn(SIM, ["boot", ...sim, "--listen", "127.0.0.1:0"]);
+    let received = "";
+    child.stdout.on("data", (b: Buffer) => received += b.toString());
+    const closed = once(child, "close");
+    const [listening] = await once(child.stderr,"data");
+    const port = Number(listening.toString().trim().split(":").at(-1));
+    const stream = new Socket();
+    try {
+      await offline.exposeFunction("localTransport",async (method:string, params: Record<string,string>)=>{
+        if(method==="bootInterfaces")return ["eth0"];
+        if(method==="bootBegin"){
+          expect(params.address).toBe("fe80::211:22ff:fe33:4455");
+          stream.connect(port,"127.0.0.1");
+          await once(stream,"connect");
+          stream.write(Buffer.concat([Buffer.from("PMB1"),Buffer.from(params.nonce,"base64url")]));
+          let data=Buffer.alloc(0);
+          do { const [part]=await once(stream,"data");data=Buffer.concat([data,part]); }
+          while(data.length<4 || data.length<4+data.readUInt32BE());
+          return data.subarray(4).toString();
+        }
+        if(method==="bootAnswer"){
+          const body=Buffer.from(params.response);
+          const length=Buffer.alloc(4);length.writeUInt32BE(body.length);
+          stream.write(Buffer.concat([length,body]));
+          const [ack]=await once(stream,"data");
+          expect(ack.toString()).toBe("OK");
+        }
+        return null;
+      });
+      await offline.evaluate(()=>{
+        const bridge=new EventTarget();
+        Object.assign(globalThis,{passmanNative:Object.assign(bridge,{
+          async postMessage(raw:string){
+            const {id,method,params}=JSON.parse(raw);
+            const transport=(globalThis as unknown as {localTransport:(m:string,p:unknown)=>Promise<unknown>}).localTransport;
+            const result=await transport(method,params);
+            bridge.dispatchEvent(new MessageEvent("message",{data:JSON.stringify({id,result})}));
+          },
+        })});
+      });
+      await offline.context().setOffline(true);
+      await offline.click("#open-offline");
+      const dialog=offline.locator("#offline-backup");
+      await dialog.locator("input[type=file]").setInputFiles(backup);
+      await dialog.locator("[name=offline-pass]").fill(PASSWORD);
+      await dialog.getByText("Unlock offline").click();
+      const direct=dialog.locator("details").filter({hasText:"Connect for offline approval"}).first();
+      await direct.locator("summary").click();
+      await direct.getByPlaceholder("MAC or local IP address").fill("00:11:22:33:44:55");
+      await expect(direct.locator("select")).toHaveValue("eth0");
+      await direct.getByText("Connect to machine").click();
+      await expect(direct).toContainText("Verified "+machineId);
+      const release=direct.getByText("Release disk keys for this boot");
+      await expect(release).toBeDisabled();
+      await direct.locator("input[type=checkbox]").check();
+      await release.click();
+      await expect(direct).toContainText("acknowledged");
+      await closed;
+      expect(JSON.parse(received)).toEqual({status:"approved",keys:[{keyId,key:diskKey}]});
+    } finally {
+      stream.destroy();child.kill();await offline.context().setOffline(false);await offline.close();
+    }
   });
 
   test("a key pair signs files and exports its certificate", async ({

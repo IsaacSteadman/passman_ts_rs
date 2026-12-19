@@ -60,6 +60,7 @@ export function exportTables(tables: PassTableData[]): string {
 }
 
 export interface Snapshot {
+  created?: string;
   vault: VaultRoot;
   account?: { username: string; serverNs: string | null };
   shared?: { name: string; vault: VaultRoot }[];
@@ -169,6 +170,7 @@ export function encryptBackup(
         version: 1,
         mode,
         ...snapshot,
+        created: new Date().toISOString(),
       }),
     ),
   );
