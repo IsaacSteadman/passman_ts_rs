@@ -773,9 +773,12 @@ def cmd_install(args):
                 if had_lib:
                     os.replace(LIB, old_lib)
                 os.replace(new_lib, LIB)
+            SBIN_LINK.parent.mkdir(parents=True, exist_ok=True)
             point(SBIN_LINK, LIB / "passman-deploy")
 
             lines = [f'u {c["user"]} - "Passman ({env})" - -' for env, c in envs.items()]
+            # (not every distribution has /etc/sysusers.d to begin with)
+            SYSUSERS_FILE.parent.mkdir(parents=True, exist_ok=True)
             write_file(SYSUSERS_FILE, "\n".join(lines) + "\n", 0o644)
             run("systemd-sysusers", SYSUSERS_FILE)
             make_dir(BACKUPS, 0o700)
