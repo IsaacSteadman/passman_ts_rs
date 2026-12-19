@@ -16,6 +16,9 @@ ExecStart=@@LIVE@@/release/bin/passman_ts_rs
 Environment=PORT=@@PORT@@
 Environment=PASSMAN_DATA_DIR=@@LIVE@@/data
 Environment=PASSMAN_DIST_DIR=@@LIVE@@/release/dist
+# Boot key release requests, kept only while their machines check in: apart
+# from the data, so they aren't backed up or copied between deployments
+Environment=PASSMAN_BOOT_REQUESTS_DIR=@@STATE_DIR@@/boot-requests
 StateDirectory=@@UNIT@@
 StateDirectoryMode=0700
 WorkingDirectory=@@STATE_DIR@@

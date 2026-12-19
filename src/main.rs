@@ -30,10 +30,28 @@ mod routes;
 mod server_policy;
 mod shared_vaults;
 
-/// Builds the server's state from its config and the data in `base_dir`.
+/// Where boot key release requests are kept, if not with the data (as under
+/// `cargo run`): `PASSMAN_BOOT_REQUESTS_DIR`, else `boot-requests` in the
+/// unit's systemd state directory (beside the data versions in a deployment,
+/// so deploys don't copy it and backups leave it out).
+fn boot_requests_dir_from_env() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("PASSMAN_BOOT_REQUESTS_DIR") {
+        return Some(dir.into());
+    }
+    // (a colon-separated list if a unit has several)
+    std::env::var("STATE_DIRECTORY")
+        .ok()
+        .and_then(|list| list.split(':').next().map(str::to_string))
+        .filter(|first| !first.is_empty())
+        .map(|state| PathBuf::from(state).join("boot-requests"))
+}
+
+/// Builds the server's state from its config and the data in `base_dir`
+/// (and boot key release requests in `boot_requests`, if not with the data).
 async fn app_state(
     base_dir: &std::path::Path,
     config: crate::config::ServerConfig,
+    boot_requests: Option<PathBuf>,
 ) -> anyhow::Result<(
     web::Data<AppState>,
     Arc<PolicyStorage>,
@@ -49,7 +67,8 @@ async fn app_state(
     let server_data_dir = base_dir.join("server_data");
     crate::shared_vaults::create_private_dir(&server_data_dir).await?;
     let shared_vaults = SharedVaults::load(&server_data_dir.join(".shared")).await?;
-    let boot = BootRegistry::load(&server_data_dir.join(".boot")).await?;
+    let boot_requests = boot_requests.unwrap_or_else(|| server_data_dir.join(".boot/requests"));
+    let boot = BootRegistry::load(&server_data_dir.join(".boot"), &boot_requests).await?;
     let push = Arc::new(
         PushService::load(&server_data_dir.join(".push"), push_contact, push_hosts).await?,
     );
@@ -92,7 +111,8 @@ async fn main() -> anyhow::Result<()> {
     if !config.rate_limit.enabled {
         println!("Rate limiting is off (RateLimit.Enabled in config.json)");
     }
-    let (app_state, policy_storage, join_handle) = app_state(&base_dir, config).await?;
+    let (app_state, policy_storage, join_handle) =
+        app_state(&base_dir, config, boot_requests_dir_from_env()).await?;
     let frontend_mode = web::Data::new(if let Ok(url) = std::env::var("FRONTEND_DEV_SERVER") {
         println!("Proxying frontend requests to {url}");
         FrontendMode::DevProxy(url)
@@ -205,7 +225,8 @@ mod tests {
         if !tmpdir.join("policies.json").exists() {
             std::fs::write(tmpdir.join("policies.json"), policies).unwrap();
         }
-        app_state(tmpdir, config).await.unwrap().0
+        // (never the environment's requests directory)
+        app_state(tmpdir, config, None).await.unwrap().0
     }
 
     /// Adds the credential headers the frontend sends.
@@ -1713,7 +1734,11 @@ mod tests {
             .uri("/boot/v1/request")
             .set_json(&request)
             .to_request();
-        assert_eq!(test::call_service(&app, req).await.status().as_u16(), 202);
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status().as_u16(), 202);
+        let body: serde_json::Value = test::read_body_json(resp).await;
+        assert_eq!(body["status"], "pending");
+        let first_challenge = body["challenge"].as_str().unwrap().to_string();
         // a nonce works once
         let req = test::TestRequest::post()
             .uri("/boot/v1/request")
@@ -1734,11 +1759,52 @@ mod tests {
         assert_eq!(list[0]["attestation"]["matchedSet"], "install");
         assert_eq!(list[0]["request"]["nonce"], request.nonce);
 
-        // the machine waits
-        let result_uri = format!("/boot/v1/result/{}?wait=0", request.nonce);
-        let req = test::TestRequest::get().uri(&result_uri).to_request();
-        let body: serde_json::Value = test::call_and_read_body_json(&app, req).await;
+        // the machine checks in, signing the server's latest challenge with
+        // the request's own key
+        let app_ref = &app;
+        let check_in = |secret: Vec<u8>,
+                        request: passman_crypto::boot::ReleaseRequest,
+                        challenge: String| async move {
+            let signature = client::sign_check_in(
+                &secret,
+                &request,
+                &sharing::b64_decode_pub(&challenge).unwrap(),
+            )
+            .unwrap();
+            let req = test::TestRequest::post()
+                .uri("/boot/v1/check-in?wait=0")
+                .set_json(serde_json::json!({
+                    "nonce": request.nonce,
+                    "challenge": challenge,
+                    "signature": sharing::b64_encode(&signature),
+                }))
+                .to_request();
+            let resp = test::call_service(app_ref, req).await;
+            let status = resp.status().as_u16();
+            let body: serde_json::Value = test::read_body_json(resp).await;
+            (status, body)
+        };
+        let (status, body) =
+            check_in(secret.clone(), request.clone(), first_challenge.clone()).await;
+        assert_eq!(status, 200);
         assert_eq!(body["status"], "pending");
+        let challenge_now = body["challenge"].as_str().unwrap().to_string();
+        assert_ne!(challenge_now, first_challenge);
+        // a used challenge gets the latest one back
+        let (status, body) = check_in(secret.clone(), request.clone(), first_challenge).await;
+        assert_eq!(status, 409);
+        assert_eq!(body["type"], "E_CHALLENGE");
+        assert_eq!(body["challenge"], challenge_now.as_str());
+        // only the request's own key can check in for it
+        let (other_secret, _) = client::ephemeral_key();
+        let (status, body) = check_in(other_secret, request.clone(), challenge_now.clone()).await;
+        assert_eq!(status, 400);
+        assert_eq!(body["type"], "E_REFUSED");
+        // and an unknown request is just not there
+        let mut unknown = request.clone();
+        unknown.nonce = sharing::b64_encode(&[7u8; 32]);
+        let (status, _) = check_in(secret.clone(), unknown, challenge_now.clone()).await;
+        assert_eq!(status, 404);
 
         // an answer not signed with the machine's release key is refused
         let other_vk = passman_crypto::boot::HybridSigner::generate_secret();
@@ -1778,8 +1844,8 @@ mod tests {
         assert_eq!(test::call_service(&app, req).await.status().as_u16(), 409);
 
         // the machine gets the answer and opens it
-        let req = test::TestRequest::get().uri(&result_uri).to_request();
-        let body: serde_json::Value = test::call_and_read_body_json(&app, req).await;
+        let (status, body) = check_in(secret.clone(), request.clone(), challenge_now).await;
+        assert_eq!(status, 200);
         assert_eq!(body["status"], "approved");
         let answer: passman_crypto::boot::ReleaseResponse =
             serde_json::from_value(body["response"].clone()).unwrap();
@@ -1805,7 +1871,7 @@ mod tests {
             .to_request();
         assert_eq!(test::call_service(&app, req).await.status().as_u16(), 400);
         let nonce = challenge().await;
-        let (_, request2) = sim::request(
+        let (secret2, request2) = sim::request(
             &m.tpm,
             &m.dk,
             "rm4a-test",
@@ -1818,7 +1884,8 @@ mod tests {
             .uri("/boot/v1/request")
             .set_json(&request2)
             .to_request();
-        assert_eq!(test::call_service(&app, req).await.status().as_u16(), 202);
+        let body: serde_json::Value = test::call_and_read_body_json(&app, req).await;
+        let challenge2 = body["challenge"].as_str().unwrap().to_string();
         let req = with_credentials(test::TestRequest::post(), &alice)
             .uri(&format!(
                 "/boot/v1/requests/{}/deny?username=alice",
@@ -1827,10 +1894,8 @@ mod tests {
             .set_json(serde_json::json!({ "reason": "not now" }))
             .to_request();
         assert_eq!(test::call_service(&app, req).await.status().as_u16(), 204);
-        let req = test::TestRequest::get()
-            .uri(&format!("/boot/v1/result/{}?wait=0", request2.nonce))
-            .to_request();
-        let body: serde_json::Value = test::call_and_read_body_json(&app, req).await;
+        let (status, body) = check_in(secret2, request2.clone(), challenge2).await;
+        assert_eq!(status, 200);
         assert_eq!(body["status"], "denied");
         assert_eq!(body["reason"], "not now");
 
@@ -1851,6 +1916,7 @@ mod tests {
                 "registered",
                 "request",
                 "refused",
+                "refused",
                 "approved",
                 "delivered",
                 "refused",
@@ -1859,57 +1925,133 @@ mod tests {
             ]
         );
         // and kept across restarts
-        let reloaded = crate::boot::BootRegistry::load(&tmpdir.path().join("server_data/.boot"))
-            .await
-            .unwrap();
+        let reloaded = crate::boot::BootRegistry::load(
+            &tmpdir.path().join("server_data/.boot"),
+            &tmpdir.path().join("server_data/.boot/requests"),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             reloaded
                 .audit_log("alice", "rm4a-test")
                 .await
                 .unwrap()
                 .len(),
-            8
+            9
         );
         assert_eq!(reloaded.machines("alice").await.len(), 1);
     }
 
+    /// A request from a simulated machine to `registry`: its one-time
+    /// secret, the request and what the server answered.
+    async fn boot_ask(
+        registry: &crate::boot::BootRegistry,
+        m: &BootMachine,
+        machine_id: &str,
+    ) -> (
+        Vec<u8>,
+        passman_crypto::boot::ReleaseRequest,
+        crate::boot::Accepted,
+    ) {
+        let nonce = registry.challenge(machine_id, None).await.unwrap();
+        let (secret, request) = passman_crypto::boot::sim::request(
+            &m.tpm,
+            &m.dk,
+            machine_id,
+            &sharing::b64_decode_pub(&nonce).unwrap(),
+            &[0, 2, 4, 7, 11],
+            &[m.key_id],
+        )
+        .unwrap();
+        let accepted = registry
+            .request(request.clone(), Some("192.0.2.9".into()))
+            .await
+            .unwrap();
+        (secret, request, accepted)
+    }
+
+    /// A check-in signing `challenge`.
+    async fn boot_check_in(
+        registry: &crate::boot::BootRegistry,
+        secret: &[u8],
+        request: &passman_crypto::boot::ReleaseRequest,
+        challenge: &str,
+        wait: std::time::Duration,
+    ) -> Result<crate::boot::CheckIn, crate::boot::BootError> {
+        let signature = passman_crypto::boot::client::sign_check_in(
+            secret,
+            request,
+            &sharing::b64_decode_pub(challenge).unwrap(),
+        )
+        .unwrap();
+        registry
+            .check_in(
+                &request.nonce,
+                challenge,
+                &sharing::b64_encode(&signature),
+                wait,
+                None,
+            )
+            .await
+    }
+
     #[actix_web::test]
     async fn boot_notification_deny_token_and_long_poll() {
-        use passman_crypto::boot::sim;
+        use crate::boot::{BootError, BootRegistry, CheckIn, Outcome};
         let tmpdir = tempfile::tempdir().unwrap();
         let registry = std::sync::Arc::new(
-            crate::boot::BootRegistry::load(tmpdir.path())
+            BootRegistry::load(tmpdir.path(), &tmpdir.path().join("requests"))
                 .await
                 .unwrap(),
         );
         let m = boot_machine("rm4a-poll");
         registry.register("alice", m.policy.clone()).await.unwrap();
-        let nonce = registry.challenge("rm4a-poll", None).await.unwrap();
-        let nonce_bytes = sharing::b64_decode_pub(&nonce).unwrap();
-        let (_, request) = sim::request(
-            &m.tpm,
-            &m.dk,
-            "rm4a-poll",
-            &nonce_bytes,
-            &[0, 2, 4, 7, 11],
-            &[m.key_id],
-        )
-        .unwrap();
-        let notification = registry
-            .request(request, Some("192.0.2.7".into()))
-            .await
-            .unwrap();
+        let (secret, request, accepted) = boot_ask(&registry, &m, "rm4a-poll").await;
+        let notification = accepted.notification;
+        assert!(accepted.notify);
+        assert!(!notification.returning);
         assert_eq!(notification.owner, "alice");
         assert_eq!(notification.matched_set.as_deref(), Some("install"));
+
+        // a check-in signs the latest challenge, with the request's key
+        let zero = std::time::Duration::ZERO;
+        let next = match boot_check_in(&registry, &secret, &request, &accepted.challenge, zero)
+            .await
+            .unwrap()
+        {
+            CheckIn::Answer {
+                outcome: Outcome::Pending,
+                challenge,
+            } => challenge,
+            other => panic!("{other:?}"),
+        };
+        // an old challenge gets the latest one, and keeps nothing alive
+        assert_eq!(
+            boot_check_in(&registry, &secret, &request, &accepted.challenge, zero).await,
+            Ok(CheckIn::Stale {
+                challenge: next.clone()
+            })
+        );
+        // another key's signature is refused
+        let (other_secret, _) = passman_crypto::boot::client::ephemeral_key();
+        assert!(matches!(
+            boot_check_in(&registry, &other_secret, &request, &next, zero).await,
+            Err(BootError::Refused(_))
+        ));
 
         // a long poll ends as soon as the request is answered
         let waiting = {
             let registry = registry.clone();
-            let nonce = nonce.clone();
+            let (secret, request, next) = (secret.clone(), request.clone(), next.clone());
             tokio::spawn(async move {
-                registry
-                    .result(&nonce, std::time::Duration::from_secs(30), None)
-                    .await
+                boot_check_in(
+                    &registry,
+                    &secret,
+                    &request,
+                    &next,
+                    std::time::Duration::from_secs(30),
+                )
+                .await
             })
         };
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -1917,134 +2059,257 @@ mod tests {
             registry
                 .deny_with_token(&sharing::b64_encode(&[0u8; 32]))
                 .await,
-            Err(crate::boot::BootError::NotFound)
+            Err(BootError::NotFound)
         );
         let started = std::time::Instant::now();
         registry
             .deny_with_token(&notification.deny_token)
             .await
             .unwrap();
-        let outcome = waiting.await.unwrap().unwrap();
+        let answer = waiting.await.unwrap().unwrap();
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
-        assert!(matches!(outcome, crate::boot::Outcome::Denied { .. }));
+        assert!(matches!(
+            answer,
+            CheckIn::Answer {
+                outcome: Outcome::Denied { .. },
+                ..
+            }
+        ));
         // the token works once
         assert_eq!(
             registry.deny_with_token(&notification.deny_token).await,
-            Err(crate::boot::BootError::Closed)
+            Err(BootError::Closed)
         );
 
-        // a newer request from the machine replaces one still waiting
-        let first = registry.challenge("rm4a-poll", None).await.unwrap();
-        let (_, r1) = sim::request(
+        // a machine waits on one request: a newer one replaces the other
+        let (s1, r1, a1) = boot_ask(&registry, &m, "rm4a-poll").await;
+        let (s2, r2, a2) = boot_ask(&registry, &m, "rm4a-poll").await;
+        assert_eq!(
+            boot_check_in(&registry, &s1, &r1, &a1.challenge, zero).await,
+            Err(BootError::NotFound)
+        );
+        let next2 = match boot_check_in(&registry, &s2, &r2, &a2.challenge, zero).await {
+            Ok(CheckIn::Answer {
+                outcome: Outcome::Pending,
+                challenge,
+            }) => challenge,
+            other => panic!("{other:?}"),
+        };
+        // (and a check-in waiting on one that's replaced hears it's gone,
+        // not that it expired)
+        let waiting = {
+            let registry = registry.clone();
+            tokio::spawn(async move {
+                boot_check_in(
+                    &registry,
+                    &s2,
+                    &r2,
+                    &next2,
+                    std::time::Duration::from_secs(30),
+                )
+                .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        boot_ask(&registry, &m, "rm4a-poll").await;
+        assert_eq!(waiting.await.unwrap(), Err(BootError::NotFound));
+        // a request for an older nonce (held up on its way, say from the boot
+        // before) can't replace a newer one
+        let old_nonce = registry.challenge("rm4a-poll", None).await.unwrap();
+        boot_ask(&registry, &m, "rm4a-poll").await;
+        let (_, late) = passman_crypto::boot::sim::request(
             &m.tpm,
             &m.dk,
             "rm4a-poll",
-            &sharing::b64_decode_pub(&first).unwrap(),
+            &sharing::b64_decode_pub(&old_nonce).unwrap(),
             &[0, 2, 4, 7, 11],
             &[m.key_id],
         )
         .unwrap();
-        registry.request(r1, None).await.unwrap();
-        let second = registry.challenge("rm4a-poll", None).await.unwrap();
-        let (_, r2) = sim::request(
-            &m.tpm,
-            &m.dk,
-            "rm4a-poll",
-            &sharing::b64_decode_pub(&second).unwrap(),
-            &[0, 2, 4, 7, 11],
-            &[m.key_id],
-        )
-        .unwrap();
-        registry.request(r2, None).await.unwrap();
-        let zero = std::time::Duration::ZERO;
-        assert_eq!(
-            registry.result(&first, zero, None).await,
-            Some(crate::boot::Outcome::Expired)
-        );
-        assert_eq!(
-            registry.result(&second, zero, None).await,
-            Some(crate::boot::Outcome::Pending)
-        );
+        assert!(matches!(
+            registry.request(late, None).await,
+            Err(BootError::Refused(_))
+        ));
         // another account's machine id can't be taken, nor its requests seen
         assert_eq!(
             registry.register("mallory", m.policy.clone()).await,
-            Err(crate::boot::BootError::Taken)
+            Err(BootError::Taken)
         );
         assert!(registry.requests("mallory").await.is_empty());
-        assert_eq!(registry.requests("alice").await.len(), 3);
+        assert_eq!(registry.requests("alice").await.len(), 1);
     }
 
     #[actix_web::test]
-    async fn boot_requests_survive_a_restart() {
-        use crate::boot::{BootRegistry, Outcome, REQUEST_TTL};
-        use passman_crypto::boot::sim;
+    async fn boot_requests_last_while_the_machine_checks_in() {
+        use crate::boot::{
+            BOOT_WINDOW, BootError, BootRegistry, CHECK_IN_WINDOW, CheckIn, Machine, Outcome,
+        };
+        use std::time::{Duration, Instant};
         let tmpdir = tempfile::tempdir().unwrap();
-        let file = tmpdir.path().join("machines/rm4a-wait.json");
-        let m = boot_machine("rm4a-wait");
-        /// A request from the machine: its nonce and deny token.
-        async fn ask(registry: &BootRegistry, m: &BootMachine) -> (String, String) {
-            let nonce = registry.challenge("rm4a-wait", None).await.unwrap();
-            let (_, request) = sim::request(
-                &m.tpm,
-                &m.dk,
-                "rm4a-wait",
-                &sharing::b64_decode_pub(&nonce).unwrap(),
-                &[0, 2, 4, 7, 11],
-                &[m.key_id],
-            )
-            .unwrap();
-            let notification = registry
-                .request(request, Some("192.0.2.9".into()))
-                .await
-                .unwrap();
-            (nonce, notification.deny_token)
-        }
-        let zero = std::time::Duration::ZERO;
+        let data = tmpdir.path().join("data/.boot");
+        let requests = tmpdir.path().join("requests");
+        let request_file = requests.join("rm4a-wait.request.json");
+        let machine_file = data.join("machines/rm4a-wait.json");
+        let load = || BootRegistry::load(&data, &requests);
+        let mut m = boot_machine("rm4a-wait");
+        let zero = Duration::ZERO;
+        let pending = |answer: Result<CheckIn, BootError>| match answer {
+            Ok(CheckIn::Answer {
+                outcome: Outcome::Pending,
+                challenge,
+            }) => challenge,
+            other => panic!("{other:?}"),
+        };
 
-        let registry = BootRegistry::load(tmpdir.path()).await.unwrap();
+        let registry = load().await.unwrap();
         registry.register("alice", m.policy.clone()).await.unwrap();
-        let (nonce, deny_token) = ask(&registry, &m).await;
+        let (secret, request, accepted) = boot_ask(&registry, &m, "rm4a-wait").await;
+        let deny_token = accepted.notification.deny_token.clone();
+        // the request is kept apart from the data (which is backed up)
+        let text = std::fs::read_to_string(&request_file).unwrap();
+        assert!(text.contains(&request.nonce));
+        // with the deny token's hash, not the token
+        assert!(!text.contains(&deny_token));
+        let machine_doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&machine_file).unwrap()).unwrap();
+        assert!(machine_doc.get("requests").is_none());
+        assert_eq!(machine_doc["boot"]["resetCount"], 7);
         drop(registry);
 
-        // still waiting after a restart, with (almost) all of its 72 hours
-        let registry = BootRegistry::load(tmpdir.path()).await.unwrap();
-        assert_eq!(
-            registry.result(&nonce, zero, None).await,
-            Some(Outcome::Pending)
-        );
+        // a restart keeps it: the machine's next check-in is told the new
+        // challenge, and the one after counts
+        let registry = load().await.unwrap();
+        let challenge = match boot_check_in(&registry, &secret, &request, &accepted.challenge, zero)
+            .await
+            .unwrap()
+        {
+            CheckIn::Stale { challenge } => challenge,
+            other => panic!("{other:?}"),
+        };
+        pending(boot_check_in(&registry, &secret, &request, &challenge, zero).await);
         let listed = registry.requests("alice").await;
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].ip.as_deref(), Some("192.0.2.9"));
-        assert!(listed[0].expires_in_secs > REQUEST_TTL.as_secs() - 60);
-        assert!(listed[0].expires_in_secs <= REQUEST_TTL.as_secs());
-        // releases from before requests were kept can still read the file,
-        // which has the deny token's hash, not the token
-        let text = std::fs::read_to_string(&file).unwrap();
-        assert!(!text.contains(&deny_token));
-        serde_json::from_str::<crate::boot::Machine>(&text).unwrap();
-
+        assert!(listed[0].expires_in_secs > BOOT_WINDOW.as_secs() - 60);
+        assert!(listed[0].expires_in_secs <= BOOT_WINDOW.as_secs());
+        assert!(listed[0].checked_in_secs_ago < 5);
         // the notification's deny token still works, and the answer is kept
         registry.deny_with_token(&deny_token).await.unwrap();
         drop(registry);
-        let registry = BootRegistry::load(tmpdir.path()).await.unwrap();
+        let registry = load().await.unwrap();
         assert!(matches!(
-            registry.result(&nonce, zero, None).await,
-            Some(Outcome::Denied { .. })
+            registry.requests("alice").await[0].outcome,
+            Outcome::Denied { .. }
         ));
 
-        // deadlines are kept as wall-clock time: one that passed while the
-        // server was down expires; one too far ahead (a wrong clock) is cut
-        // to 72 hours
-        let set_deadline = |nonce: &str, deadline: u64| {
+        // a machine that stops checking in loses its request, from disk too
+        let (secret, request, accepted) = boot_ask(&registry, &m, "rm4a-wait").await;
+        assert!(accepted.notification.returning);
+        // (the owner was told about this boot minutes ago, before the
+        // restart: not again yet)
+        assert!(!accepted.notify);
+        let now = Instant::now();
+        registry.sweep_at(now + CHECK_IN_WINDOW / 2).await;
+        assert!(request_file.exists());
+        registry
+            .sweep_at(now + CHECK_IN_WINDOW + Duration::from_secs(1))
+            .await;
+        assert!(!request_file.exists());
+        assert!(registry.requests("alice").await.is_empty());
+        assert_eq!(
+            boot_check_in(&registry, &secret, &request, &accepted.challenge, zero).await,
+            Err(BootError::NotFound)
+        );
+        let audit = registry.audit_log("alice", "rm4a-wait").await.unwrap();
+        let last = audit.last().unwrap();
+        assert!(
+            last.detail
+                .as_deref()
+                .unwrap()
+                .contains("stopped checking in")
+        );
+        // (the boot stays recorded with the machine, written before any
+        // request is, so a crash between the writes can't leave a request
+        // counted against no boot)
+        let machine: Machine =
+            serde_json::from_str(&std::fs::read_to_string(&machine_file).unwrap()).unwrap();
+        assert_eq!(machine.boot.as_ref().unwrap().reset_count, 7);
+
+        // and gets the rest of its boot's 72 hours when it's back (by the
+        // TPM's clock, in the same boot)
+        m.tpm.clock += 5 * 3600 * 1000;
+        let (secret, request, accepted) = boot_ask(&registry, &m, "rm4a-wait").await;
+        assert!(accepted.notification.returning);
+        // (the owner is told about a machine coming back at most every 10
+        // minutes)
+        assert!(!accepted.notify);
+        let listed = registry.requests("alice").await;
+        let left = listed[0].expires_in_secs;
+        assert!(left > 67 * 3600 - 60 && left <= 67 * 3600, "{left}");
+        let audit = registry.audit_log("alice", "rm4a-wait").await.unwrap();
+        assert!(
+            audit
+                .last()
+                .unwrap()
+                .detail
+                .as_deref()
+                .unwrap()
+                .contains("back in the same boot, 5 h 0 min")
+        );
+        pending(boot_check_in(&registry, &secret, &request, &accepted.challenge, zero).await);
+
+        // past the 72 hours, the boot gets nothing (it has to restart)
+        m.tpm.clock += 67 * 3600 * 1000;
+        let nonce = registry.challenge("rm4a-wait", None).await.unwrap();
+        let (_, late) = passman_crypto::boot::sim::request(
+            &m.tpm,
+            &m.dk,
+            "rm4a-wait",
+            &sharing::b64_decode_pub(&nonce).unwrap(),
+            &[0, 2, 4, 7, 11],
+            &[m.key_id],
+        )
+        .unwrap();
+        assert!(matches!(
+            registry.request(late, None).await,
+            Err(BootError::TooLate(_))
+        ));
+        // a new boot (the TPM's reset count went up) gets 72 hours, and a
+        // notification
+        m.tpm.reset_count += 1;
+        let (_, _, accepted) = boot_ask(&registry, &m, "rm4a-wait").await;
+        assert!(!accepted.notification.returning);
+        assert!(accepted.notify);
+        assert!(registry.requests("alice").await[0].expires_in_secs > BOOT_WINDOW.as_secs() - 60);
+        // (the machine file says which boot, and is still a plain Machine to
+        // the releases before)
+        let machine_text = std::fs::read_to_string(&machine_file).unwrap();
+        let machine: Machine = serde_json::from_str(&machine_text).unwrap();
+        assert_eq!(machine.boot.unwrap().reset_count, 8);
+        // a clock that went back is a new boot too (a cleared TPM starts its
+        // counts over)
+        m.tpm.clock -= 3600 * 1000;
+        let (_, _, accepted) = boot_ask(&registry, &m, "rm4a-wait").await;
+        assert!(!accepted.notification.returning);
+        assert!(accepted.notify);
+        drop(registry);
+
+        // a loaded request gets a full window to check in again
+        let registry = load().await.unwrap();
+        registry
+            .sweep_at(Instant::now() + CHECK_IN_WINDOW / 2)
+            .await;
+        assert_eq!(registry.requests("alice").await.len(), 1);
+        drop(registry);
+
+        // deadlines are kept as wall-clock time: one too far ahead (a wrong
+        // clock) is cut to the boot window; one that passed while the server
+        // was down expires
+        let set_deadline = |deadline: u64| {
             let mut doc: serde_json::Value =
-                serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
-            for request in doc["requests"].as_array_mut().unwrap() {
-                if request["nonce"] == nonce {
-                    assert_eq!(request["outcome"], json!({"status": "pending"}));
-                    request["deadline"] = deadline.into();
-                }
-            }
-            std::fs::write(&file, serde_json::to_vec(&doc).unwrap()).unwrap();
+                serde_json::from_str(&std::fs::read_to_string(&request_file).unwrap()).unwrap();
+            doc["deadline"] = deadline.into();
+            std::fs::write(&request_file, serde_json::to_vec(&doc).unwrap()).unwrap();
         };
         let now_ms = || {
             std::time::SystemTime::now()
@@ -2052,38 +2317,75 @@ mod tests {
                 .unwrap()
                 .as_millis() as u64
         };
-        let (late, _) = ask(&registry, &m).await;
-        drop(registry);
-        set_deadline(&late, now_ms() - 1000);
-        let registry = BootRegistry::load(tmpdir.path()).await.unwrap();
-        assert_eq!(
-            registry.result(&late, zero, None).await,
-            Some(Outcome::Expired)
-        );
-        let (early, _) = ask(&registry, &m).await;
-        drop(registry);
-        set_deadline(&early, now_ms() + 10 * REQUEST_TTL.as_millis() as u64);
-        let registry = BootRegistry::load(tmpdir.path()).await.unwrap();
+        set_deadline(now_ms() + 10 * BOOT_WINDOW.as_millis() as u64);
+        let registry = load().await.unwrap();
         let listed = registry.requests("alice").await;
-        let early_info = listed.iter().find(|r| r.nonce == early).unwrap();
-        assert!(early_info.expires_in_secs <= REQUEST_TTL.as_secs());
-        assert_eq!(early_info.outcome, Outcome::Pending);
-
-        // a request that can't be read is dropped, not fatal
+        assert_eq!(listed[0].outcome, Outcome::Pending);
+        assert!(listed[0].expires_in_secs <= BOOT_WINDOW.as_secs());
         drop(registry);
-        let mut doc: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
-        doc["requests"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"nonce": "x"}));
-        std::fs::write(&file, serde_json::to_vec(&doc).unwrap()).unwrap();
-        let registry = BootRegistry::load(tmpdir.path()).await.unwrap();
+        set_deadline(now_ms() - 1000);
+        let registry = load().await.unwrap();
         assert_eq!(
-            registry.result(&early, zero, None).await,
-            Some(Outcome::Pending)
+            registry.requests("alice").await[0].outcome,
+            Outcome::Expired
         );
-        assert_eq!(registry.result("x", zero, None).await, None);
+        drop(registry);
+
+        // an answer the machine doesn't collect goes after 5 minutes, even
+        // across a restart
+        let registry = load().await.unwrap();
+        let (_, request, _) = boot_ask(&registry, &m, "rm4a-wait").await;
+        let response = passman_crypto::boot::make_response(
+            &m.vk,
+            &request,
+            &[(m.key_id.to_vec(), m.disk_key.clone())],
+        )
+        .unwrap();
+        registry
+            .approve("alice", &request.nonce, response)
+            .await
+            .unwrap();
+        drop(registry);
+        set_deadline(now_ms() - 1000);
+        let registry = load().await.unwrap();
+        assert!(registry.requests("alice").await.is_empty());
+        assert!(!request_file.exists());
+        let audit = registry.audit_log("alice", "rm4a-wait").await.unwrap();
+        let last = audit.last().unwrap().detail.clone().unwrap();
+        assert!(last.contains("didn't collect the answer"), "{last}");
+
+        // files that can't be read, or are for machines that are gone, are
+        // dropped rather than keeping the server from starting; files that
+        // aren't the server's are left alone
+        boot_ask(&registry, &m, "rm4a-wait").await;
+        drop(registry);
+        std::fs::write(&request_file, b"{").unwrap();
+        std::fs::write(requests.join("gone.request.json"), b"{}").unwrap();
+        std::fs::write(requests.join(".rm4a-wait.request.json.tmp"), b"{").unwrap();
+        std::fs::write(requests.join("rm4a-wait.json"), b"{").unwrap();
+        std::fs::write(requests.join("notes.txt"), b"mine").unwrap();
+        std::fs::create_dir(requests.join("keep")).unwrap();
+        let registry = load().await.unwrap();
+        assert!(registry.requests("alice").await.is_empty());
+        let mut left: Vec<String> = std::fs::read_dir(&requests)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["keep", "notes.txt", "rm4a-wait.json"]);
+        drop(registry);
+
+        // a machine file from the release that kept requests in it is
+        // written again without them
+        let mut doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&machine_file).unwrap()).unwrap();
+        doc["requests"] = serde_json::json!([{ "nonce": "old" }]);
+        std::fs::write(&machine_file, serde_json::to_vec(&doc).unwrap()).unwrap();
+        let registry = load().await.unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&machine_file).unwrap()).unwrap();
+        assert!(doc.get("requests").is_none());
+        assert_eq!(registry.machines("alice").await.len(), 1);
     }
 
     #[actix_web::test]

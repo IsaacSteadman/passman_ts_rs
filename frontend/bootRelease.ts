@@ -92,6 +92,7 @@ type ReleaseRequest = {
   machineId: string;
   nonce: string;
   ephemeralKey: string;
+  checkInKey: string;
   quote: { attest: string; signature: string };
   pcrs: { bank: string; values: Record<string, string> };
   keyIds: string[];
@@ -104,6 +105,13 @@ type RequestInfo = {
   receivedAt: number;
   ip: string | null;
   expiresInSecs: number;
+  /** Seconds since the machine last checked in (it does about every
+   *  minute while it waits; a request it stops checking in for goes). */
+  checkedInSecsAgo: number;
+  /** When this boot first asked (Unix ms). */
+  bootStarted: number;
+  /** The machine asked before in this boot, went quiet and came back. */
+  returning: boolean;
   status: "pending" | "approved" | "denied" | "expired";
   reason?: string;
   request: ReleaseRequest;
@@ -227,6 +235,13 @@ function timeLeftText(secs: number): string {
   return minutes % 60 === 0
     ? `${hours} h left`
     : `${hours} h ${minutes % 60} min left`;
+}
+
+/** "just now", "40 s ago", "3 min ago". */
+function agoText(secs: number): string {
+  if (secs < 5) return "just now";
+  if (secs < 60) return `${secs} s ago`;
+  return `${Math.floor(secs / 60)} min ago`;
 }
 
 export function initBootPanel(
@@ -381,14 +396,18 @@ export function initBootPanel(
       denied: `denied${info.reason ? `: ${info.reason}` : ""}`,
       expired: "expired",
     }[info.status];
-    card.append(
-      el("h4", "", `${info.machineId}: ${statusText}`),
-      el(
-        "p",
-        "pm-field-hint",
-        `Asked ${timeText(info.receivedAt)} from ${info.ip ?? "an unknown address"}.`,
-      ),
-    );
+    const asked = [
+      `Asked ${timeText(info.receivedAt)} from ${info.ip ?? "an unknown address"}.`,
+    ];
+    if (info.status === "pending")
+      asked.push(`Online: checked in ${agoText(info.checkedInSecsAgo)}.`);
+    if (info.returning)
+      asked.push(
+        `Back online: this boot first asked ${timeText(info.bootStarted)}.`,
+      );
+    const askedText = el("p", "pm-field-hint", asked.join(" "));
+    askedText.setAttribute("name", "request-asked");
+    card.append(el("h4", "", `${info.machineId}: ${statusText}`), askedText);
     if (localError) {
       const warning = el("p", "pm-modal-error", localError);
       warning.setAttribute("name", "check-error");

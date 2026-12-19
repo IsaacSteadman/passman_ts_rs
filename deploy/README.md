@@ -14,6 +14,7 @@ made at install and kept in its data directory.
 | releases (root-owned)        | `/opt/passman-ts-rs/releases/<commit>-<time>/`                                          |
 | what runs                    | `/opt/passman-ts-rs/live/<env>` → `deployments/<id>/` (`release` and `data` links)      |
 | data (each env's own user)   | `/var/lib/passman-ts-rs[-staging]/versions/<time>-<release>/`                           |
+| boot key release requests    | `/var/lib/passman-ts-rs[-staging]/boot-requests/` (not in backups or data versions)     |
 | config of the tool           | `/etc/passman-ts-rs/deploy.json` (root, 0600)                                           |
 | backups                      | `/var/backups/passman-ts-rs/<env>/<env>-<time>.tar.zst` (root, 0700)                    |
 | units                        | `passman-ts-rs.service`, `passman-ts-rs-staging.service`, `passman-ts-rs-backup.timer` |
@@ -57,7 +58,10 @@ so one link says both what release an environment runs and on which data.
   for staging). A shared vault change writes several files, so a copy is
   only taken with the service stopped: it's down for the few seconds that
   takes (clients retry). They're on the same disk: copy
-  `/var/backups/passman-ts-rs` elsewhere too.
+  `/var/backups/passman-ts-rs` elsewhere too. Waiting boot key release
+  requests are left out: they last only while their machines check in
+  (minutes at a time, and a machine asks again), so they're kept in
+  `boot-requests/` beside the data versions, not in them.
 
 ## First time
 

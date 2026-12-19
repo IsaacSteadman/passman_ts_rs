@@ -89,6 +89,10 @@ type BootNotification = {
   time: number;
   ip: string | null;
   matchedSet: string | null;
+  /** The machine asked before in this boot, went quiet and came back. */
+  returning: boolean;
+  /** When this boot first asked (Unix ms). */
+  bootStarted: number;
   denyToken: string;
 };
 
@@ -125,10 +129,15 @@ self.addEventListener("push", (event) => {
           { action: "review", title: "Review" },
           { action: "deny", title: "Deny" },
         ];
+        const back = notification.returning
+          ? ` Back online; this boot first asked ${new Date(notification.bootStarted).toLocaleString()}.`
+          : "";
         await self.registration.showNotification(
-          `Boot request: ${notification.machineId}`,
+          notification.returning
+            ? `Boot request: ${notification.machineId} is back`
+            : `Boot request: ${notification.machineId}`,
           {
-            body: `${pcrs}. From ${notification.ip ?? "an unknown address"} at ${new Date(notification.time).toLocaleTimeString()}. Account ${opened!.username}.`,
+            body: `${pcrs}. From ${notification.ip ?? "an unknown address"} at ${new Date(notification.time).toLocaleTimeString()}.${back} Account ${opened!.username}.`,
             tag: `boot-${notification.nonce}`,
             requireInteraction: true,
             data: notification,

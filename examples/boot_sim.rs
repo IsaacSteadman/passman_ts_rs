@@ -14,7 +14,9 @@
 //! `boot` prints the outcome as JSON (with the released keys in hex: this is
 //! a simulator) and exits 0 if the keys were released, 2 if refused.
 //! `--change-pcr N` measures something new into PCR N first, as a changed
-//! boot image would.
+//! boot image would. Every `boot` is a new boot of the machine (its TPM's
+//! reset count goes up) unless `--same-boot 1` is given: the client starting
+//! again in a boot that has already asked.
 
 use anyhow::{Context, anyhow, bail};
 use passman_crypto::boot::{
@@ -39,6 +41,9 @@ struct State {
     /// to the TPM.
     dk: String,
     pcrs: BTreeMap<u8, String>,
+    /// The TPM's reset count: one more every boot.
+    #[serde(default)]
+    reset_count: u32,
 }
 
 fn unhex(text: &str) -> anyhow::Result<Vec<u8>> {
@@ -52,7 +57,7 @@ fn unhex(text: &str) -> anyhow::Result<Vec<u8>> {
         .collect()
 }
 
-fn tpm_of(state: &State) -> anyhow::Result<SoftwareTpm> {
+fn tpm_of(state: &State, clock: u64) -> anyhow::Result<SoftwareTpm> {
     let mut pcrs = BTreeMap::new();
     for (index, value) in &state.pcrs {
         let bytes: [u8; 32] = unhex(value)?
@@ -60,7 +65,7 @@ fn tpm_of(state: &State) -> anyhow::Result<SoftwareTpm> {
             .map_err(|_| anyhow!("bad PCR value"))?;
         pcrs.insert(*index, bytes);
     }
-    SoftwareTpm::from_parts(&unhex(&state.ak)?, pcrs, 1)
+    SoftwareTpm::from_parts(&unhex(&state.ak)?, pcrs, state.reset_count, clock)
 }
 
 struct Args {
@@ -105,11 +110,12 @@ fn enroll(args: &Args) -> anyhow::Result<()> {
             ak: hex(&tpm.ak_secret()),
             dk: b64_encode(&HybridSigner::generate_secret()),
             pcrs: tpm.pcrs.iter().map(|(i, v)| (*i, hex(v))).collect(),
+            reset_count: 0,
         };
         std::fs::write(&path, serde_json::to_vec_pretty(&state)?)?;
         state
     };
-    let tpm = tpm_of(&state)?;
+    let tpm = tpm_of(&state, 0)?;
     let dk = HybridSigner::from_secret(&b64_decode_pub(&state.dk)?)?;
     let enrollment = Enrollment {
         v: 1,
@@ -149,17 +155,57 @@ async fn post(client: &awc::Client, url: &str, body: &Value) -> anyhow::Result<(
         .await
         .map_err(|e| anyhow!("{url}: {e}"))?;
     let status = response.status().as_u16();
+    // a connection lost in the body is like one lost before it: try again
     let body = response
-        .json::<Value>()
+        .body()
         .limit(1 << 20)
         .await
-        .unwrap_or(Value::Null);
+        .map_err(|e| anyhow!("{url}: {e}"))?;
+    let body = match serde_json::from_slice::<Value>(&body) {
+        Ok(body) => body,
+        // (a success always has a JSON body)
+        Err(e) if (200..300).contains(&status) => bail!("{url}: {e}"),
+        // (an error page from a proxy, say)
+        Err(_) => Value::Null,
+    };
     Ok((status, body))
+}
+
+/// How long to wait before trying again after a dropped connection or a
+/// server error (a restart: a deploy, a backup).
+const RETRY: Duration = Duration::from_secs(5);
+
+/// What a step of the exchange came to.
+enum Step {
+    /// The server's answer.
+    Answer(u16, Value),
+    /// No answer (no connection, a 5xx, a 429): try again shortly.
+    Retry(String),
+}
+
+async fn step(client: &awc::Client, url: &str, body: &Value) -> Step {
+    match post(client, url, body).await {
+        Ok((status, _)) if status >= 500 || status == 429 => Step::Retry(format!("{status}")),
+        Ok((status, body)) => Step::Answer(status, body),
+        Err(e) => Step::Retry(format!("{e}")),
+    }
+}
+
+/// Prints an outcome that released nothing.
+fn not_released(body: Value) -> bool {
+    println!("{body}");
+    false
 }
 
 async fn boot(args: &Args) -> anyhow::Result<bool> {
     let path = PathBuf::from(option(args, "state")?);
     let mut state: State = serde_json::from_slice(&std::fs::read(&path)?)?;
+    // every run is a new boot (the TPM's reset count goes up), unless it's
+    // the client starting again in the same boot
+    if !args.options.contains_key("same-boot") {
+        state.reset_count += 1;
+        std::fs::write(&path, serde_json::to_vec_pretty(&state)?)?;
+    }
     if let Some(index) = args.options.get("change-pcr") {
         let index: u8 = index.parse()?;
         let old = state.pcrs.get(&index).cloned().unwrap_or_default();
@@ -176,70 +222,115 @@ async fn boot(args: &Args) -> anyhow::Result<bool> {
                 .map_err(|_| anyhow!("a key id is 16 bytes"))
         })
         .collect::<anyhow::Result<_>>()?;
-    let tpm = tpm_of(&state)?;
     let dk = b64_decode_pub(&state.dk)?;
     let client = http_client();
 
-    let (status, body) = post(
-        &client,
-        &format!("{server}/boot/v1/challenge"),
-        &json!({ "machineId": state.machine_id }),
-    )
-    .await?;
-    if status != 200 {
-        bail!("challenge refused ({status}): {body}");
-    }
-    let nonce = b64_decode_pub(body["nonce"].as_str().ok_or_else(|| anyhow!("no nonce"))?)?;
-    let (secret, request) = passman_crypto::boot::sim::request(
-        &tpm,
-        &dk,
-        &state.machine_id,
-        &nonce,
-        &QUOTED,
-        &key_ids,
-    )?;
-    let (status, body) = post(
-        &client,
-        &format!("{server}/boot/v1/request"),
-        &serde_json::to_value(&request)?,
-    )
-    .await?;
-    if status != 202 {
-        println!(
-            "{}",
-            json!({ "status": "refused", "code": status, "error": body })
-        );
-        return Ok(false);
-    }
-    eprintln!("waiting for the owner's answer…");
+    // ask for the key, and ask again whenever the server has lost the
+    // request (the machine was offline too long, or the server was reset)
     loop {
-        // the server keeps the request through a restart (a deploy, a
-        // backup), so a dropped connection or a 5xx means ask again shortly
-        let url = format!("{server}/boot/v1/result/{}?wait=55", request.nonce);
-        let body: Value = match client.get(url).send().await {
-            Ok(mut response) if !response.status().is_server_error() => {
-                match response.json().limit(1 << 20).await {
-                    Ok(body) => body,
-                    Err(e) => {
-                        eprintln!("result: {e}; asking again in 5 s");
-                        tokio::time::sleep(Duration::from_secs(5)).await;
-                        continue;
-                    }
-                }
-            }
-            Ok(response) => {
-                eprintln!("result: {}; asking again in 5 s", response.status());
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                continue;
-            }
-            Err(e) => {
-                eprintln!("result: {e}; asking again in 5 s");
-                tokio::time::sleep(Duration::from_secs(5)).await;
+        // (a real TPM's clock counts the milliseconds it has been on; the
+        // server measures the boot's 72 hours with it)
+        let clock = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis() as u64;
+        let tpm = tpm_of(&state, clock)?;
+        let (status, body) = match step(
+            &client,
+            &format!("{server}/boot/v1/challenge"),
+            &json!({ "machineId": state.machine_id }),
+        )
+        .await
+        {
+            Step::Answer(status, body) => (status, body),
+            Step::Retry(why) => {
+                eprintln!("challenge: {why}; trying again in 5 s");
+                tokio::time::sleep(RETRY).await;
                 continue;
             }
         };
+        if status != 200 {
+            bail!("challenge refused ({status}): {body}");
+        }
+        let nonce = b64_decode_pub(body["nonce"].as_str().ok_or_else(|| anyhow!("no nonce"))?)?;
+        let (secret, request) = passman_crypto::boot::sim::request(
+            &tpm,
+            &dk,
+            &state.machine_id,
+            &nonce,
+            &QUOTED,
+            &key_ids,
+        )?;
+        let (status, body) = match step(
+            &client,
+            &format!("{server}/boot/v1/request"),
+            &serde_json::to_value(&request)?,
+        )
+        .await
+        {
+            Step::Answer(status, body) => (status, body),
+            Step::Retry(why) => {
+                eprintln!("request: {why}; asking again in 5 s");
+                tokio::time::sleep(RETRY).await;
+                continue;
+            }
+        };
+        if status != 202 {
+            // (410: too long after this boot began; only a reboot helps)
+            return Ok(not_released(
+                json!({ "status": "refused", "code": status, "error": body }),
+            ));
+        }
+        let mut challenge = body["challenge"]
+            .as_str()
+            .ok_or_else(|| anyhow!("no challenge"))?
+            .to_string();
+        eprintln!("waiting for the owner's answer…");
+
+        // check in until there's an answer: each check-in signs the latest
+        // challenge with the request's own key, and keeps it alive
+        let url = format!("{server}/boot/v1/check-in?wait=55");
+        let body = loop {
+            let signature = client::sign_check_in(&secret, &request, &b64_decode_pub(&challenge)?)?;
+            let check_in = json!({
+                "nonce": request.nonce,
+                "challenge": challenge,
+                "signature": b64_encode(&signature),
+            });
+            match step(&client, &url, &check_in).await {
+                Step::Answer(200, body) => {
+                    if let Some(next) = body["challenge"].as_str() {
+                        challenge = next.to_string();
+                    }
+                    if body["status"] != "pending" {
+                        break Some(body);
+                    }
+                }
+                // a newer challenge (the server restarted): sign that
+                Step::Answer(409, body) if body["challenge"].is_string() => {
+                    challenge = body["challenge"].as_str().unwrap_or_default().to_string();
+                }
+                // the request is gone: ask again
+                Step::Answer(404, _) => break None,
+                Step::Answer(status, body) => {
+                    return Ok(not_released(
+                        json!({ "status": "refused", "code": status, "error": body }),
+                    ));
+                }
+                Step::Retry(why) => {
+                    eprintln!("check-in: {why}; trying again in 5 s");
+                    tokio::time::sleep(RETRY).await;
+                }
+            }
+        };
+        let Some(mut body) = body else {
+            eprintln!("the server has no request now; asking again");
+            continue;
+        };
+        // (the outcome, without the next check-in's challenge)
+        if let Some(fields) = body.as_object_mut() {
+            fields.remove("challenge");
+        }
         match body["status"].as_str() {
-            Some("pending") => continue,
             Some("approved") => {
                 let answer: ReleaseResponse = serde_json::from_value(body["response"].clone())?;
                 let keys = client::open_response(&vk, &secret, &request, &answer)?;
@@ -250,10 +341,9 @@ async fn boot(args: &Args) -> anyhow::Result<bool> {
                 println!("{}", json!({ "status": "approved", "keys": keys }));
                 return Ok(true);
             }
-            _ => {
-                println!("{body}");
-                return Ok(false);
-            }
+            // (expired: 72 hours after the boot's first request; asking
+            // again would get a 410)
+            _ => return Ok(not_released(body)),
         }
     }
 }

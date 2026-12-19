@@ -79,15 +79,20 @@ now (like PCR 1) can be enforced later with *Enforced PCRs…*.
 
 1. `POST /boot/v1/challenge` `{"machineId": "rack-1"}` →
    `{"nonce": "<base64url, 32 bytes>", "expiresInSecs": 300}`. A nonce is
-   good for one request, for 5 minutes.
-2. The machine makes a one-time key, has its TPM quote the SHA-256 PCR bank
-   (RM4A's: 0, 1, 2, 4, 7, 11) with qualifying data
-   SHA3-256("rm4a-q" ‖ nonce ‖ one-time public key), and signs the request
-   with DK (context `rm4a-release-req-v1`). What's signed is the frames
-   (each a 4-byte little-endian length, then the bytes) of: the machine id,
-   the nonce, the one-time public key, the TPMS_ATTEST, the TPMT_SIGNATURE,
-   `sha256`, the PCRs (frames of index byte ‖ 32-byte value, in index order)
-   and the key ids (concatenated).
+   good for one request, for 5 minutes, and only until a request with
+   another of the machine's nonces is taken (so a request held up on its
+   way can't replace a newer one).
+2. The machine makes a one-time key and a check-in key (a hybrid Ed25519 +
+   ML-DSA-65 signing key, like DK; `boot_sim` derives it from the one-time
+   secret as SHA3-256("rm4a-check-in-key" ‖ secret), but only its public
+   key is in the protocol), has its TPM quote the SHA-256 PCR bank (RM4A's:
+   0, 1, 2, 4, 7, 11) with qualifying data SHA3-256("rm4a-q" ‖ nonce ‖
+   one-time public key ‖ check-in public key), and signs the request with
+   DK (context `rm4a-release-req-v1`). What's signed is the frames (each a
+   4-byte little-endian length, then the bytes) of: the machine id, the
+   nonce, the one-time public key, the check-in public key, the TPMS_ATTEST,
+   the TPMT_SIGNATURE, `sha256`, the PCRs (frames of index byte ‖ 32-byte
+   value, in index order) and the key ids (concatenated).
 3. `POST /boot/v1/request`:
 
    ```json
@@ -95,6 +100,7 @@ now (like PCR 1) can be enforced later with *Enforced PCRs…*.
      "machineId": "rack-1",
      "nonce": "<base64url>",
      "ephemeralKey": "<base64url, 1216 bytes>",
+     "checkInKey": "<base64url, 1985 bytes>",
      "quote": { "attest": "<base64url>", "signature": "<base64url>" },
      "pcrs": { "bank": "sha256", "values": { "0": "<hex>", … } },
      "keyIds": ["<hex>"],
@@ -103,13 +109,27 @@ now (like PCR 1) can be enforced later with *Enforced PCRs…*.
    ```
 
    The server checks it against the registered policy (DK's signature, the
-   quote's signature by AK, that the quote is of this nonce and one-time key,
-   that the PCR values are the ones quoted and cover the enforced PCRs, that
-   only this machine's keys are asked for) and answers `202
-   {"status": "pending", "nonce": …}`. PCRs that match no approved set don't
-   make it fail: the owner is shown the difference. A newer request from the
-   same machine replaces its pending ones.
-4. The owner is notified, and the web app shows the request. The browser
+   quote's signature by AK, that the quote is of this nonce, one-time key
+   and check-in key, that the PCR values are the ones quoted and cover the
+   enforced PCRs, that only this machine's keys are asked for) and answers
+   `202 {"status": "pending", "nonce": …, "challenge": "<base64url, 32
+   bytes>"}`. PCRs that match no approved set don't make it fail: the owner
+   is shown the difference. A newer request from the same machine replaces
+   the one before.
+
+   The quote's clock info says which boot this is: the TPM's reset count
+   changes at every boot (the server only compares it for equality: TPMs
+   obfuscate it, consistently, for keys outside the endorsement hierarchy),
+   and its clock counts the milliseconds the machine has been on. The server
+   keeps the reset count and clock of the boot's first request with the
+   machine. A boot gets **72 hours by the TPM's clock from its first
+   request**: a later request in the same boot (the machine was offline for a
+   while, or `rm4a-unlock` started again) gets what's left, and one after the
+   72 hours gets `410 {"type": "E_TOO_LATE"}`; only a reboot asks again. A
+   new boot (another reset count, or a clock that went back) starts over.
+4. The owner is notified (about a machine back in a boot that already
+   asked: at most once every 10 minutes, a restart of the server included), and the web app shows the request, when it
+   was last checked in, and when its boot first asked. The browser
    checks it again with the policy from the vault (not the server's copy) and
    shows which approved set the PCRs match, or the closest and how each PCR
    differs. *Approve* sends the keys; *Approve and trust these PCRs* also
@@ -124,34 +144,61 @@ now (like PCR 1) can be enforced later with *Enforced PCRs…*.
    VK (context `rm4a-release-resp-v1`) the frames of machine id, nonce, ctKem,
    ctX and the keys (frames of the frames of key id and ciphertext). The
    server checks VK's signature before passing it on.
-6. `GET /boot/v1/result/{nonce}?wait=55` waits up to 55 seconds for the
-   answer, then gives one of:
+6. While it waits, the machine checks in: `POST /boot/v1/check-in?wait=55`
+   with
 
    ```json
-   {"status": "pending"}
-   {"status": "approved", "response": {"ctKem": "…", "ctX": "…", "keys": [{"keyId": "<hex>", "ciphertext": "<base64url>"}], "signature": "…"}}
-   {"status": "denied", "reason": "not this time"}
-   {"status": "expired"}
+   {"nonce": "<the request's>", "challenge": "<the latest>", "signature": "<base64url>"}
    ```
 
+   signed with the check-in key (context `rm4a-check-in-v1`) over the frames
+   of the machine id, the nonce and the challenge. It waits up to 55 seconds
+   for the answer, then gives one of these, each with the `"challenge"` the
+   next check-in signs:
+
+   ```json
+   {"status": "pending", "challenge": "…"}
+   {"status": "approved", "response": {"ctKem": "…", "ctX": "…", "keys": [{"keyId": "<hex>", "ciphertext": "<base64url>"}], "signature": "…"}, "challenge": "…"}
+   {"status": "denied", "reason": "not this time", "challenge": "…"}
+   {"status": "expired", "challenge": "…"}
+   ```
+
+   A challenge works once; a check-in signing an older one gets `409
+   {"type": "E_CHALLENGE", "challenge": <the latest>}` and should sign that.
+   A check-in for a request that's gone, or that a newer request from the
+   machine replaced while it waited, gets a 404.
+   Only the request's check-in key can keep it alive, so nobody who has seen
+   the nonce can.
+
    The machine checks VK's signature with the public key in its boot image,
-   decapsulates, decrypts, and checks each key against its id. A request
-   waits up to 72 hours for the owner, so a machine that powers on while
-   they're away can still be given its keys; an answer can be fetched for 5
-   minutes after it's given. The machine keeps its one-time key in memory
-   while it waits (a reboot loses it, and starts a new request).
+   decapsulates, decrypts, and checks each key against its id. It keeps its
+   one-time and check-in keys in memory while it waits (a reboot loses them,
+   and starts a new request). An answer can be fetched for 5 minutes after
+   it's given.
 
-   Requests and answers are kept with the machine's registration, so a
-   restart of the server (a deploy, a backup) doesn't lose them. A machine
-   that can't connect, or gets a 5xx, should wait a few seconds and ask for
-   the same nonce again; only a 404 means the request is gone and it has to
-   start over from step 1. A newer request from the same machine replaces
-   one still waiting.
+   **A request lasts only while its machine checks in.** One without a
+   check-in for 2 minutes is deleted (from disk too) and disappears from the
+   owner's list; the audit log says so. When the machine is back it asks
+   again (step 1), in the same boot, and gets the rest of its 72 hours. So the
+   owner only sees requests from machines that are online and waiting now.
 
-Failures are `{"type": "E_…", "message": …}`. An unknown machine or nonce,
-or a request that fails the checks (`E_REFUSED`), counts as a failed login
-for the client's IP in the rate limiter, so machine ids can't be found by
-guessing and the endpoints can't be used to make the server do much work.
+   Requests are kept on disk while they last, apart from the account data
+   (`PASSMAN_BOOT_REQUESTS_DIR`; under the deployment's systemd state
+   directory, not in `server_data`), so they aren't in backups or copied
+   between deployments: a restart of the server (a deploy, a backup) keeps
+   them, and the machine's next check-in gets a 409 with a new challenge
+   (challenges are only kept in memory). Only the deny token's hash is
+   stored. A machine that can't connect, or gets a 5xx or 429, should wait a
+   few seconds and check in again; a 404 means the request is gone and it
+   starts over from step 1.
+
+Failures are `{"type": "E_…", "message": …}`. An unknown machine, a request
+that fails the checks or a check-in with a bad signature (`E_REFUSED`)
+counts as a failed login for the client's IP in the rate limiter, so machine
+ids can't be found by guessing and the endpoints can't be used to make the
+server do much work. A check-in for a request that's gone (404), a stale
+challenge (409) and a boot past its 72 hours (410) don't: they're what a
+real machine gets.
 
 The owner's routes take the account's credentials like the rest of the API:
 `GET /boot/v1/machines`, `PUT` and `DELETE /boot/v1/machines/{id}`,
@@ -205,8 +252,10 @@ $B boot --state sim.json --server http://localhost:8080 --vk rack-1-vk.pub --key
 $B boot … --change-pcr 4   # as after a kernel update: the PCRs won't match
 ```
 
-`boot` waits for the owner, then prints `{"status": "approved", "keys": …}`
-and exits 0, or prints the denial or error and exits 2. `tests/boot.spec.ts`
+`boot` waits for the owner, checking in, then prints `{"status":
+"approved", "keys": …}` and exits 0, or prints the denial or error and exits
+2. Each run is a new boot; `--same-boot 1` runs again in the boot before (as
+`rm4a-unlock` starting over would), which gets what's left of its 72 hours. `tests/boot.spec.ts`
 runs through enrolling, approving, a PCR change and denying with it.
 
 ## Limitations

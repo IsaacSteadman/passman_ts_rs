@@ -59,6 +59,9 @@ pub const PCR_COUNT: u8 = 24;
 
 pub const CONTEXT_REQUEST: &str = "rm4a-release-req-v1";
 pub const CONTEXT_RESPONSE: &str = "rm4a-release-resp-v1";
+pub const CONTEXT_CHECK_IN: &str = "rm4a-check-in-v1";
+/// The challenge a check-in signs (see `check_in_message`).
+pub const CHALLENGE_SIZE: usize = 32;
 const KDF_INFO: &[u8] = b"rm4a-release-v1";
 const QUOTE_LABEL: &[u8] = b"rm4a-q";
 
@@ -417,8 +420,27 @@ pub fn normalize_attestation_key(text: &str) -> Result<Vec<u8>> {
 
 /// The value qualifying a quote for a request: SHA3-256("rm4a-q" ‖ nonce ‖
 /// one-time public key).
-pub fn qualifying_data(nonce: &[u8], ephemeral_public: &[u8]) -> [u8; 32] {
-    sha3(&[QUOTE_LABEL, nonce, ephemeral_public])
+/// What the TPM's quote is bound to: the nonce, the one-time key and the
+/// check-in key (each a fixed size).
+pub fn qualifying_data(nonce: &[u8], ephemeral_public: &[u8], check_in_public: &[u8]) -> [u8; 32] {
+    sha3(&[QUOTE_LABEL, nonce, ephemeral_public, check_in_public])
+}
+
+/// What a check-in signs (with `CONTEXT_CHECK_IN`): the machine is still
+/// there, in the boot that made this request, and has seen this challenge.
+pub fn check_in_message(machine_id: &str, nonce: &[u8], challenge: &[u8]) -> Vec<u8> {
+    encode_frames(&[machine_id.as_bytes(), nonce, challenge])
+}
+
+/// Checks a check-in's signature with the request's check-in key.
+pub fn verify_check_in(request: &ReleaseRequest, challenge: &[u8], signature: &[u8]) -> Result<()> {
+    let decoded = request.decode()?;
+    hybrid_verify(
+        &decoded.check_in_key,
+        CONTEXT_CHECK_IN,
+        &check_in_message(&request.machine_id, &decoded.nonce, challenge),
+        signature,
+    )
 }
 
 // ── Machines ─────────────────────────────────────────────────────────────────
@@ -560,6 +582,9 @@ pub struct ReleaseRequest {
     pub nonce: String,
     /// The one-time public key to encrypt the disk key to (base64url).
     pub ephemeral_key: String,
+    /// A one-time signing key (Ed25519 + ML-DSA-65, base64url) the machine
+    /// signs its check-ins with while it waits.
+    pub check_in_key: String,
     pub quote: Quote,
     pub pcrs: PcrValues,
     /// The disk keys asked for (hex key ids).
@@ -572,6 +597,7 @@ pub struct ReleaseRequest {
 pub struct DecodedRequest {
     pub nonce: [u8; NONCE_SIZE],
     pub ephemeral_key: Vec<u8>,
+    pub check_in_key: Vec<u8>,
     pub attest: Vec<u8>,
     pub quote_signature: Vec<u8>,
     pub pcrs: BTreeMap<u8, [u8; 32]>,
@@ -621,6 +647,11 @@ impl ReleaseRequest {
                 "the one-time key",
                 EPHEMERAL_PUBLIC_SIZE,
             )?,
+            check_in_key: b64_decode_sized(
+                &self.check_in_key,
+                "the check-in key",
+                HYBRID_PUBLIC_SIZE,
+            )?,
             attest,
             quote_signature,
             pcrs,
@@ -637,6 +668,7 @@ impl DecodedRequest {
             machine_id,
             &self.nonce,
             &self.ephemeral_key,
+            &self.check_in_key,
             &self.attest,
             &self.quote_signature,
             &self.pcrs,
@@ -645,10 +677,12 @@ impl DecodedRequest {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn signed_request_bytes(
     machine_id: &str,
     nonce: &[u8],
     ephemeral_key: &[u8],
+    check_in_key: &[u8],
     attest: &[u8],
     quote_signature: &[u8],
     pcrs: &BTreeMap<u8, [u8; 32]>,
@@ -668,6 +702,7 @@ fn signed_request_bytes(
         machine_id.as_bytes(),
         nonce,
         ephemeral_key,
+        check_in_key,
         attest,
         quote_signature,
         b"sha256",
@@ -720,6 +755,8 @@ pub fn check_request(policy: &MachinePolicy, request: &ReleaseRequest) -> Result
         "the request is for another machine"
     );
     let decoded = request.decode()?;
+    check_hybrid_public(&decoded.check_in_key)
+        .map_err(|e| anyhow!("the check-in key isn't valid ({e})"))?;
     let dk = b64_decode(&policy.dk_public_key, "the device key")?;
     hybrid_verify(
         &dk,
@@ -732,8 +769,13 @@ pub fn check_request(policy: &MachinePolicy, request: &ReleaseRequest) -> Result
     verify_quote_signature(&ak, &decoded.attest, &decoded.quote_signature)?;
     let quote = parse_quote(&decoded.attest)?;
     ensure!(
-        quote.extra_data == qualifying_data(&decoded.nonce, &decoded.ephemeral_key),
-        "the quote isn't bound to this request's nonce and one-time key"
+        quote.extra_data
+            == qualifying_data(
+                &decoded.nonce,
+                &decoded.ephemeral_key,
+                &decoded.check_in_key
+            ),
+        "the quote isn't bound to this request's nonce and one-time keys"
     );
     // the values sent must be exactly the ones quoted
     let quoted: BTreeSet<u8> = quote.pcrs.iter().copied().collect();
@@ -1053,6 +1095,30 @@ pub mod client {
         Ok(ml_kem::DecapsulationKey::<MlKem768>::from_seed(Array(seed)))
     }
 
+    /// The check-in key a one-time secret signs check-ins with: derived from
+    /// it, so the machine keeps one secret per request. (Only the public key
+    /// is in the protocol: a client may make its check-in key any way.)
+    pub fn check_in_signer(ephemeral_secret: &[u8]) -> Result<HybridSigner> {
+        ensure!(
+            ephemeral_secret.len() == EPHEMERAL_SECRET_SIZE,
+            "bad one-time secret"
+        );
+        HybridSigner::from_secret(&sha3(&[b"rm4a-check-in-key", ephemeral_secret]))
+    }
+
+    /// A check-in for `request`, signing the server's latest challenge.
+    pub fn sign_check_in(
+        ephemeral_secret: &[u8],
+        request: &ReleaseRequest,
+        challenge: &[u8],
+    ) -> Result<Vec<u8>> {
+        let nonce = b64_decode_sized(&request.nonce, "the nonce", NONCE_SIZE)?;
+        check_in_signer(ephemeral_secret)?.sign(
+            CONTEXT_CHECK_IN,
+            &check_in_message(&request.machine_id, &nonce, challenge),
+        )
+    }
+
     pub fn ephemeral_public(secret: &[u8]) -> Result<Vec<u8>> {
         let kem = kem_key(secret)?;
         let mut out = kem.encapsulation_key().to_bytes().to_vec();
@@ -1065,13 +1131,15 @@ pub mod client {
     }
 
     /// Signs a request with DK, given the TPM's quote over
-    /// `qualifying_data(nonce, ephemeral_public)` and the PCR values.
+    /// `qualifying_data(nonce, ephemeral_public, check_in_public)` and the
+    /// PCR values.
     #[allow(clippy::too_many_arguments)]
     pub fn sign_request(
         dk_secret: &[u8],
         machine_id: &str,
         nonce: &[u8],
         ephemeral_public: &[u8],
+        check_in_public: &[u8],
         attest: &[u8],
         quote_signature: &[u8],
         pcrs: &BTreeMap<u8, [u8; 32]>,
@@ -1081,6 +1149,7 @@ pub mod client {
             machine_id,
             nonce,
             ephemeral_public,
+            check_in_public,
             attest,
             quote_signature,
             pcrs,
@@ -1091,6 +1160,7 @@ pub mod client {
             machine_id: machine_id.to_string(),
             nonce: b64_encode(nonce),
             ephemeral_key: b64_encode(ephemeral_public),
+            check_in_key: b64_encode(check_in_public),
             quote: Quote {
                 attest: b64_encode(attest),
                 signature: b64_encode(quote_signature),
@@ -1155,7 +1225,10 @@ pub mod sim {
     pub struct SoftwareTpm {
         pub ak: SigningKey,
         pub pcrs: BTreeMap<u8, [u8; 32]>,
+        /// TPMS_CLOCK_INFO: how many times the TPM was reset (at each boot),
+        /// and its clock (milliseconds it has been powered).
         pub reset_count: u32,
+        pub clock: u64,
     }
 
     impl SoftwareTpm {
@@ -1171,6 +1244,7 @@ pub mod sim {
                 ak: SigningKey::from_slice(&key).expect("a valid scalar"),
                 pcrs,
                 reset_count: 7,
+                clock: 123_456,
             }
         }
 
@@ -1179,11 +1253,13 @@ pub mod sim {
             ak_secret: &[u8],
             pcrs: BTreeMap<u8, [u8; 32]>,
             reset_count: u32,
+            clock: u64,
         ) -> Result<Self> {
             Ok(Self {
                 ak: SigningKey::from_slice(ak_secret).map_err(|_| anyhow!("bad AK"))?,
                 pcrs,
                 reset_count,
+                clock,
             })
         }
 
@@ -1223,7 +1299,7 @@ pub mod sim {
             attest.extend_from_slice(&name);
             attest.extend_from_slice(&(qualifying.len() as u16).to_be_bytes());
             attest.extend_from_slice(qualifying);
-            attest.extend_from_slice(&123_456u64.to_be_bytes()); // clock
+            attest.extend_from_slice(&self.clock.to_be_bytes());
             attest.extend_from_slice(&self.reset_count.to_be_bytes());
             attest.extend_from_slice(&0u32.to_be_bytes()); // restart count
             attest.push(1); // safe
@@ -1258,10 +1334,11 @@ pub mod sim {
         key_ids: &[[u8; KEY_ID_SIZE]],
     ) -> Result<(Vec<u8>, ReleaseRequest)> {
         let (secret, public) = client::ephemeral_key();
-        let (attest, sig) = tpm.quote(&qualifying_data(nonce, &public), quoted);
+        let check_in = client::check_in_signer(&secret)?.public_key();
+        let (attest, sig) = tpm.quote(&qualifying_data(nonce, &public, &check_in), quoted);
         let pcrs: BTreeMap<u8, [u8; 32]> = quoted.iter().map(|i| (*i, tpm.pcrs[i])).collect();
         let request = client::sign_request(
-            dk_secret, machine_id, nonce, &public, &attest, &sig, &pcrs, key_ids,
+            dk_secret, machine_id, nonce, &public, &check_in, &attest, &sig, &pcrs, key_ids,
         )?;
         Ok((secret, request))
     }
@@ -1341,6 +1418,55 @@ mod tests {
     }
 
     #[test]
+    fn check_ins_are_signed_by_the_requests_own_key() {
+        let (tpm, dk, _, disk_key, policy) = setup();
+        let id = crate::keys::symmetric_key_id(&disk_key);
+        let (secret, request) =
+            sim::request(&tpm, &dk, "rm4a", &[5; 32], &ENFORCED, &[id]).unwrap();
+        check_request(&policy, &request).unwrap();
+        let challenge = [9u8; CHALLENGE_SIZE];
+        let signature = client::sign_check_in(&secret, &request, &challenge).unwrap();
+        verify_check_in(&request, &challenge, &signature).unwrap();
+        // for this challenge only
+        assert!(verify_check_in(&request, &[8u8; CHALLENGE_SIZE], &signature).is_err());
+        // and only by this request's one-time secret
+        let (other_secret, _) = client::ephemeral_key();
+        let other = client::sign_check_in(&other_secret, &request, &challenge).unwrap();
+        assert!(verify_check_in(&request, &challenge, &other).is_err());
+        // another request (another boot) can't sign for this one
+        let (_, request2) = sim::request(&tpm, &dk, "rm4a", &[6; 32], &ENFORCED, &[id]).unwrap();
+        assert!(verify_check_in(&request2, &challenge, &signature).is_err());
+
+        // the check-in key is bound by the quote: one swapped in and signed
+        // with DK (an attacker with DK but not the TPM) is refused
+        let decoded = request.decode().unwrap();
+        let (third_secret, _) = client::ephemeral_key();
+        let swapped = client::check_in_signer(&third_secret).unwrap().public_key();
+        let resigned = client::sign_request(
+            &dk,
+            "rm4a",
+            &decoded.nonce,
+            &decoded.ephemeral_key,
+            &swapped,
+            &decoded.attest,
+            &decoded.quote_signature,
+            &decoded.pcrs,
+            &decoded.key_ids,
+        )
+        .unwrap();
+        assert!(
+            check_request(&policy, &resigned)
+                .unwrap_err()
+                .to_string()
+                .contains("bound")
+        );
+        // and a key that isn't one is refused outright
+        let mut garbage = request.clone();
+        garbage.check_in_key = b64_encode(&[0u8; HYBRID_PUBLIC_SIZE]);
+        assert!(check_request(&policy, &garbage).is_err());
+    }
+
+    #[test]
     fn pcr_mismatch_is_reported_not_refused() {
         let (_, dk, _, disk_key, policy) = setup();
         let changed = sim::SoftwareTpm::new(b"new kernel");
@@ -1386,6 +1512,7 @@ mod tests {
             "rm4a",
             &decoded.nonce,
             &other_public,
+            &decoded.check_in_key,
             &decoded.attest,
             &decoded.quote_signature,
             &decoded.pcrs,

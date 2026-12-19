@@ -1,13 +1,14 @@
 //! Routes for boot key release (see `crate::boot` and docs/boot-release.md).
 //!
-//! The machine's routes (`challenge`, `request`, `result`) need no account:
-//! the machine proves itself with its device key and TPM quote, and gets
-//! nothing it can use without the owner's answer. Failed attempts count
-//! against the client's address like a wrong password. The owner's routes
-//! take the same credentials as their vault's.
+//! The machine's routes (`challenge`, `request`, `check-in`) need no
+//! account: the machine proves itself with its device key and TPM quote (and
+//! its check-ins with the request's check-in key), and gets nothing it can
+//! use without the owner's answer. Failed attempts count against the
+//! client's address like a wrong password. The owner's routes take the same
+//! credentials as their vault's.
 
 use crate::{
-    boot::{BootError, MAX_MACHINES_PER_USER},
+    boot::{BootError, CheckIn, MAX_MACHINES_PER_USER},
     rate_limit::{ServerPassRejected, client_ip},
     routes::{
         base::AppState,
@@ -39,7 +40,7 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             )
             .service(challenge)
             .service(request)
-            .service(result)
+            .service(check_in)
             .service(deny_with_token)
             .service(list_machines)
             .service(put_machine)
@@ -91,6 +92,8 @@ fn boot_error(e: BootError) -> HttpResponse {
         ),
         BootError::Invalid(m) => error(StatusCode::BAD_REQUEST, "E_INVALID", &m),
         BootError::Refused(m) => rejected(error(StatusCode::BAD_REQUEST, "E_REFUSED", &m)),
+        // (a real machine, just too long after it booted: not a failed attempt)
+        BootError::TooLate(m) => error(StatusCode::GONE, "E_TOO_LATE", &m),
         BootError::Closed => error(
             StatusCode::CONFLICT,
             "E_CLOSED",
@@ -149,11 +152,17 @@ async fn request(
     }
     let nonce = request.nonce.clone();
     match app_state.boot.request(request, ip_string(&req)).await {
-        Ok(notification) => {
-            let owner = notification.owner.clone();
-            let notification = serde_json::to_value(&notification).unwrap_or_default();
-            app_state.push.notify(&owner, None, &notification).await;
-            HttpResponse::Accepted().json(json!({ "status": "pending", "nonce": nonce }))
+        Ok(accepted) => {
+            if accepted.notify {
+                let owner = accepted.notification.owner.clone();
+                let notification = serde_json::to_value(&accepted.notification).unwrap_or_default();
+                app_state.push.notify(&owner, None, &notification).await;
+            }
+            HttpResponse::Accepted().json(json!({
+                "status": "pending",
+                "nonce": nonce,
+                "challenge": accepted.challenge,
+            }))
         }
         Err(BootError::NotFound) => rejected(boot_error(BootError::NotFound)),
         Err(e) => boot_error(e),
@@ -165,22 +174,61 @@ struct WaitParams {
     wait: Option<u64>,
 }
 
-/// The owner's answer: `{"status": "pending" | "approved" | "denied" |
-/// "expired", …}`, waiting up to `wait` seconds (at most 55) while it's
-/// pending.
-#[get("/result/{nonce}")]
-async fn result(
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckInBody {
+    nonce: String,
+    challenge: String,
+    signature: String,
+}
+
+/// A waiting machine checking in, with the request's check-in key's
+/// signature of the latest challenge (in the body, so nonces stay out of
+/// access logs). Gives the owner's answer, `{"status": "pending" |
+/// "approved" | "denied" | "expired", …, "challenge": <the next one>}`,
+/// waiting up to `wait` seconds (at most 55) while it's pending; 409 with
+/// the latest challenge if it signed an older one; 404 if the request is
+/// gone (the machine stopped checking in, or the server lost it), and the
+/// machine should ask again.
+#[post("/check-in")]
+async fn check_in(
     app_state: web::Data<AppState>,
     req: HttpRequest,
-    path: web::Path<String>,
     query: web::Query<WaitParams>,
+    body: web::Json<CheckInBody>,
 ) -> impl Responder {
     let wait = Duration::from_secs(query.wait.unwrap_or(MAX_WAIT_SECS).min(MAX_WAIT_SECS));
-    match app_state.boot.result(&path, wait, ip_string(&req)).await {
-        Some(outcome) => HttpResponse::Ok()
-            .insert_header(("Cache-Control", "no-store"))
-            .json(outcome),
-        None => rejected(boot_error(BootError::NotFound)),
+    let body = body.into_inner();
+    match app_state
+        .boot
+        .check_in(
+            &body.nonce,
+            &body.challenge,
+            &body.signature,
+            wait,
+            ip_string(&req),
+        )
+        .await
+    {
+        Ok(CheckIn::Answer {
+            outcome,
+            challenge: next,
+        }) => {
+            let mut answer = serde_json::to_value(&outcome).unwrap_or_default();
+            answer["challenge"] = next.into();
+            HttpResponse::Ok()
+                .insert_header(("Cache-Control", "no-store"))
+                .json(answer)
+        }
+        Ok(CheckIn::Stale { challenge: latest }) => HttpResponse::Conflict().json(json!({
+            "type": "E_CHALLENGE",
+            "message": "sign the latest challenge",
+            "challenge": latest,
+        })),
+        // (the usual way a machine learns its request is gone: not a
+        // failed attempt, and nonces can't be guessed anyway)
+        Err(BootError::NotFound) => boot_error(BootError::NotFound),
+        Err(e) => boot_error(e),
     }
 }
 
