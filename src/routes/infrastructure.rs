@@ -162,3 +162,17 @@ pub async fn authorize_change(
     }
     Ok(())
 }
+
+pub(crate) async fn interval(app: &AppState) -> Option<u8> {
+    let Some(entry) = binding(app).await.ok()? else {
+        return Some(6);
+    };
+    let Some((lock, _)) = app.shared_vaults.lookup(&entry.id) else {
+        return Some(6);
+    };
+    let _state = lock.read().await;
+    let wire = tokio::fs::read(app.shared_vaults.current_path(&entry.id))
+        .await
+        .ok()?;
+    Some(config(&wire).ok()?.interval_hours)
+}

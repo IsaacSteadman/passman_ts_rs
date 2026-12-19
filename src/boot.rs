@@ -447,6 +447,10 @@ impl Inner {
 }
 
 impl BootRegistry {
+    pub(crate) async fn freeze(&self) -> impl Drop + '_ {
+        self.inner.lock().await
+    }
+
     /// Registrations from `dir`; requests from `requests_dir`.
     pub async fn load(dir: &Path, requests_dir: &Path) -> anyhow::Result<Self> {
         create_private_dir(dir).await?;

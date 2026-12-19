@@ -1,10 +1,10 @@
 # Written by passman-deploy from deploy/templates/passman-ts-rs-backup.timer.in.
 [Unit]
-Description=Back up Passman's data daily
+Description=Back up Passman's data when changed
 
 [Timer]
-OnCalendar=*-*-* 03:30:00
-RandomizedDelaySec=30m
+OnCalendar=*-*-* *:00/5:00
+AccuracySec=1s
 Persistent=true
 
 [Install]

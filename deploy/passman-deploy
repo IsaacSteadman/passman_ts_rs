@@ -9,7 +9,7 @@ behind nginx, each with its own system user and data directory. Run as root.
   passman-deploy rollback ENV [--data]     go back to the previous release
                                            (--data: and to its data)
   passman-deploy status
-  passman-deploy backup [ENV...]           what the daily timer runs
+  passman-deploy backup [ENV...]           force a local backup
   passman-deploy restore ENV ARCHIVE       run on the data in a backup
   passman-deploy seed-staging --yes        copy production's data to staging
   passman-deploy enroll-infrastructure ENV issue a 15-minute enrollment secret
@@ -33,6 +33,7 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import signal
 import stat
 import subprocess
@@ -71,7 +72,7 @@ DEFAULTS = {
         "unit": "passman-ts-rs-staging",
         "port": 13060,
         "keepDataVersions": 5,
-        "keepBackups": 7,
+        "keepBackups": 15,
     },
 }
 ENV_KEYS = {
@@ -874,7 +875,7 @@ def healthy(c, release=None):
     return False
 
 
-def activate(env, envs, state, release, action, source=None, prepared=None):
+def activate(env, envs, state, release, action, source=None, prepared=None, emergency=False):
     """Runs `release` on `env` with new data: a copy of the data version
     `source` (the live one by default), or `prepared` (a new version made by
     the caller). If anything goes wrong (the release doesn't come up, an
@@ -882,6 +883,23 @@ def activate(env, envs, state, release, action, source=None, prepared=None):
     c = envs[env]
     unit = f"{c['unit']}.service"
     old_release, old_data = live(env, c)
+
+    def protect_previous(stopped):
+        try:
+            if stopped:
+                archive_data(env, c, state_dir(c) / "versions" / old_data)
+            else:
+                backup(env, c)
+        except Exception as e:
+            if env == "production" and not emergency:
+                raise Fail(f"pre-deployment backup failed: {e}") from e
+            warn(f"{env}: continuing despite failed pre-deployment backup: {e}")
+
+    legacy_capture = False
+    if old_release and old_data and action in ("deploy", "promote"):
+        legacy_capture = not (state_dir(c) / "capture.sock").is_socket()
+        if not legacy_capture:
+            protect_previous(False)
     data = prepared or unused_name(state_dir(c) / "versions", f"{now_id()}-{release}")
     state["pending"] = {
         "env": env, "release": release, "data": data, "action": action,
@@ -893,6 +911,8 @@ def activate(env, envs, state, release, action, source=None, prepared=None):
     save_state(state)
     try:
         run("systemctl", "stop", unit)
+        if legacy_capture:
+            protect_previous(True)
         if prepared is None:
             copy_version(c, source or old_data, data)
             state["pending"]["created"] = True
@@ -1120,7 +1140,7 @@ def cmd_promote(args):
             raise Fail("nothing is deployed on staging")
         if not healthy(envs["staging"], release):
             raise Fail(f"staging isn't answering with {release}, so it isn't promoted")
-        activate("production", envs, state, release, "promote")
+        activate("production", envs, state, release, "promote", emergency=args.allow_failed_backup)
         prune(envs, state)
     say(f"production runs {release} at https://{envs['production']['domain']}")
 
@@ -1147,39 +1167,107 @@ def cmd_rollback(args):
     say(f"{env} runs {target['release']} again")
 
 
-def backup(env, c, state):
+def archive_data(env, c, data):
     target_dir = BACKUPS / env
     for leftover in target_dir.glob(".*.tmp"):
         remove(leftover)
     name = unused_name(target_dir, f"{env}-{now_id()}", ".tar.zst")
     tmp = target_dir / f".{name}.tmp"
     try:
-        with quiesced(env, c, state) as data:
-            if data is None:
-                return None
-            check_space(target_dir, size_of(data))
-            run("tar", "--zstd", "-C", data, "-cf", tmp, ".")
+        check_space(target_dir, size_of(data))
+        run("tar", "--zstd", "-C", data, "-cf", tmp, "config.json", "policies.json", "server_data")
         os.chmod(tmp, 0o600)
+        # Read the compressed stream through EOF, including its checksum.
+        run("zstd", "-q", "-t", tmp)
         put_in_place(tmp, target_dir / name)
     finally:
         remove(tmp)
-    kept = sorted(target_dir.glob(f"{env}-*.tar.zst"))
+    kept = sorted(target_dir.glob(f"{env}-*.tar.zst"), key=lambda p: p.stat().st_mtime_ns)
     for old in kept[: max(0, len(kept) - c["keepBackups"])]:
         remove(old)
     return target_dir / name
 
 
+def generation(data):
+    """Filesystem change token, sampled BEFORE capture. A concurrent change
+    can cause one extra archive but cannot be cleared by completing this one.
+    Include audit and push data, exclude the tracker and transient uploads."""
+    digest = hashlib.sha256()
+    def add(name, info):
+        digest.update(os.fsencode(name) + b"\0")
+        digest.update(f"{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_ctime_ns};".encode())
+    for name in ("config.json", "policies.json"):
+        add(name, (data / name).lstat())
+    def fail(error):
+        raise error
+    for root, dirs, files, fd in os.fwalk(data / "server_data", onerror=fail):
+        dirs.sort()
+        for name in sorted(files):
+            if name.endswith(".tmp") and name.startswith("."):
+                continue
+            try:
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            add(Path(root, name).relative_to(data), info)
+    return digest.hexdigest()
+
+
+@contextlib.contextmanager
+def control(c, command):
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(300)
+        client.connect(str(state_dir(c) / "capture.sock"))
+        client.sendall(command)
+        yield client
+
+
+def backup(env, c, scheduled=False):
+    if not live(env, c)[0]:
+        return "nothing deployed"
+    data = live_data(env, c)
+    if data is None:
+        return "no data yet"
+    tracker = BACKUPS / env / ".last-local.json"
+    previous = json.loads(tracker.read_text()) if tracker.exists() else {}
+    if scheduled:
+        with control(c, b"PM00") as client:
+            reply = client.recv(1)
+            if not reply:
+                raise Fail("capture socket closed while reading backup interval")
+            hours = int.from_bytes(reply)
+            if not 1 <= hours <= 6:
+                raise Fail("invalid backup interval")
+        age = time.time() - previous.get("time", 0)
+        if 0 <= age < hours * 3600 - 300 and (tracker.parent / previous.get("archive", "")).is_file():
+            return "not due"
+    token = generation(data)
+    if scheduled and previous.get("generation") == token and (tracker.parent / previous["archive"]).is_file():
+        return "unchanged"
+    check_space(state_dir(c), size_of(data))
+    started = time.time()
+    with control(c, b"PM01") as client:
+        if client.recv(2, socket.MSG_WAITALL) != b"OK":
+            raise Fail("the service could not capture a consistent snapshot")
+        archive = archive_data(env, c, state_dir(c) / "capture.tmp")
+    write_file(tracker, json.dumps(dict(time=started, generation=token, archive=archive.name)), 0o600)
+    return archive
+
+
 def cmd_backup(args):
     with Lock():
         envs = load_config()
-        state = load_state()
-        # (an interrupted switch is left to the next deploy, promote,
-        # rollback, restore or seed: the backup unit can't write the data
-        # directories that squaring it up may need to)
-        restart_stopped(state, envs)
+        if load_state()["pending"]:
+            raise Fail("resolve the interrupted deployment before capturing data")
+        failures = []
         for env in args.envs or ENVS:
-            made = backup(env, envs[env], state)
-            say(f"{env}: {made or 'no data yet'}")
+            try:
+                made = backup(env, envs[env], args.scheduled)
+                say(f"{env}: {made}")
+            except Exception as e:
+                failures.append(f"{env}: {e}")
+        if failures:
+            raise Fail("; ".join(failures))
 
 
 def infrastructure_binding(data, env):
@@ -1382,12 +1470,14 @@ def main():
     p.add_argument("bundle")
     p.set_defaults(func=cmd_deploy)
     p = sub.add_parser("promote")
+    p.add_argument("--allow-failed-backup", action="store_true", help="emergency only: proceed even if the production backup fails")
     p.set_defaults(func=cmd_promote)
     p = sub.add_parser("rollback")
     p.add_argument("env", choices=ENVS)
     p.add_argument("--data", action="store_true")
     p.set_defaults(func=cmd_rollback)
     p = sub.add_parser("backup")
+    p.add_argument("--scheduled", action="store_true")
     p.add_argument("envs", nargs="*", choices=ENVS)
     p.set_defaults(func=cmd_backup)
     p = sub.add_parser("restore")

@@ -53,12 +53,22 @@ so one link says both what release an environment runs and on which data.
 - **Backups.** Every deploy, promote, rollback, restore and seed makes a new
   data version from a copy of the current one, so earlier data is kept as
   it was (the last 10 for production, 5 for staging; see "Data is never
-  lost" for which ones are dropped). A timer also archives
-  each environment's data daily at about 03:30 (30 kept for production, 7
-  for staging). A shared vault change writes several files, so a copy is
-  only taken with the service stopped: it's down for the few seconds that
-  takes (clients retry). They're on the same disk: copy
-  `/var/backups/passman-ts-rs` elsewhere too. Waiting boot key release
+  lost" for which ones are dropped). The timer checks every five minutes and archives
+  changed data at the configured interval (default six hours, adjustable
+  from one to six). It keeps 30 production and 15 staging archives by
+  default. The change token covers file identity, size and change times,
+  including boot audits and push settings. It is sampled before capture so
+  edits during compression trigger a later backup. The service drains
+  writers and briefly pauses mutations and boot approvals while copying,
+  then resumes before compression. Reads of personal vaults continue.
+  Scheduled backups fail if the live capture socket is unavailable. Install
+  the new unit templates and restart the updated server to enable capture.
+  Existing deployments also archive their previous data before stopping the
+  service. Only releases without the capture socket use the stop window.
+  Edits after capture remain in the data version copied at shutdown. All
+  local archives count toward retention, including pre-deploy archives. Backup failure blocks promotion unless you deliberately run
+  `promote --allow-failed-backup` in an emergency. Staging warns and proceeds.
+  These local copies share a disk with the service. Waiting boot key release
   requests are left out: they last only while their machines check in
   (minutes at a time, and a machine asks again), so they're kept in
   `boot-requests/` beside the data versions, not in them.
@@ -155,7 +165,7 @@ journal). One `passman-deploy` runs at a time (the backup timer included).
   Production is stopped for the few seconds the copy takes. This command
   is disabled while either environment is enrolled or has a pending secret.
   An unused secret stops blocking the command after 15 minutes.
-- `sudo passman-deploy backup [ENV…]`: archive now (what the timer runs).
+- `sudo passman-deploy backup [ENV…]`: force an archive now.
 - `sudo passman-deploy restore ENV ARCHIVE`: runs `ENV` (on its current
   release) with the data from a backup archive. The data before is kept
   (`rollback ENV --data` goes back to a copy of it).
@@ -179,7 +189,7 @@ Configuration history holds up to 20 changes in the current membership
 epoch and starts over on a membership change. Deleting values or history
 does not remove copies from older backups or other devices.
 
-These settings do not yet schedule or upload backups. Protect local
+Cloud uploads are not enabled yet. Protect local
 deployment archives as carefully as the live data directory. Restoring an
 archive carrying an infrastructure binding into another environment is refused.
 
@@ -212,9 +222,8 @@ environment on either what it ran before or what it was switching to, each a
 complete release and complete data. systemd starts the enabled services at
 boot as usual. A switch is recorded in `state.json` before it starts, so the
 next `deploy`, `promote`, `rollback`, `restore`, `seed-staging` or `install`
-finishes it (if it switched and the release answers) or undoes it. Those, and
-`backup` (the daily timer's included), start any service a run stopped and
-didn't start again (a copy for a deploy, promote, seed or backup stops one for
+finishes it (if it switched and the release answers) or undoes it. Those commands start any service a run stopped and
+didn't start again (a copy for a deploy, promote or seed stops one for
 a few seconds); `status` shows when either is needed. An interrupted
 `install` has to be run again before anything else runs (the backup timer
 included). SIGTERM and SIGHUP are handled like Ctrl-C.

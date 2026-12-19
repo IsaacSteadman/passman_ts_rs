@@ -177,6 +177,10 @@ fn tls_config() -> anyhow::Result<Arc<rustls::ClientConfig>> {
 }
 
 impl PushService {
+    pub(crate) async fn freeze(&self) -> impl Drop + '_ {
+        self.subscriptions.lock().await
+    }
+
     /// Loads the VAPID key (making one the first time) and the
     /// subscriptions from `dir`.
     pub async fn load(

@@ -1,36 +1,29 @@
-# Daily backups of Passman's data. Written by passman-deploy from
+# Scheduled backups of Passman's data. Written by passman-deploy from
 # deploy/templates/passman-ts-rs-backup.service.in.
 [Unit]
 Description=Back up Passman's data
 
 [Service]
 Type=oneshot
-ExecStart=@@SBIN@@ backup
+ExecStart=@@SBIN@@ backup --scheduled
 Nice=10
-IOSchedulingClass=idle
 UMask=0077
-# Stops each service for the few seconds its data is archived (so the
-# archive is consistent), then checks it answers on 127.0.0.1. Reads the
-# data directories (owned by the services' users) and writes only to the
-# backup directory. (systemd only lets a root caller without CAP_SYS_ADMIN
-# stop and start services if polkit allows it.)
-CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SYS_ADMIN
+# The per-environment service takes the snapshot via its local socket.
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE
 NoNewPrivileges=yes
 ProtectSystem=strict
-# (and its own state, which says which service it stopped)
-ReadWritePaths=@@BACKUPS@@ @@OPT@@
+ReadWritePaths=@@BACKUPS@@
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
 IPAddressDeny=any
-IPAddressAllow=localhost
 ProtectHostname=yes
 ProtectClock=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
 ProtectControlGroups=yes
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictAddressFamilies=AF_UNIX
 RestrictNamespaces=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes

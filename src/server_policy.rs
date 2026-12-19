@@ -151,6 +151,7 @@ enum Counter {
 /// the increment and one for the compensating decrement.
 pub struct RollbackHandle {
     committed: bool,
+    rollback_guard: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
     policy_storage: Arc<PolicyStorage>,
     key: String,
     counter: Counter,
@@ -170,8 +171,10 @@ impl Drop for RollbackHandle {
         let storage = self.policy_storage.clone();
         let key = std::mem::take(&mut self.key);
         let counter = self.counter;
+        let guard = self.rollback_guard.take();
         tokio::spawn(async move {
             storage.decrement(&key, counter).await;
+            drop(guard);
         });
     }
 }
@@ -308,6 +311,8 @@ type Policies = HashMap<String, PolicyConfig>;
 
 pub struct PolicyStorage {
     policies: RwLock<Policies>,
+    saving: tokio::sync::Mutex<()>,
+    rollbacks: Arc<RwLock<()>>,
     /// Wakes the save task; `notify_one` keeps a permit if the task is busy
     /// saving, so a change made during a save is not lost.
     notify: Notify,
@@ -342,6 +347,8 @@ impl PolicyStorage {
                 }
             }),
             notify: Notify::new(),
+            saving: tokio::sync::Mutex::new(()),
+            rollbacks: Arc::new(RwLock::new(())),
             config,
             path: server_policy_path,
         });
@@ -359,10 +366,16 @@ impl PolicyStorage {
         ))
     }
 
+    pub async fn flush_for_capture(&self) -> anyhow::Result<()> {
+        let _drained = self.rollbacks.write().await;
+        self.save().await
+    }
+
     /// Writes the policies to a temporary file, flushes it to disk, then
     /// renames it over `policies.json`, so a crash mid-save leaves the old
     /// file intact.
     pub async fn save(&self) -> anyhow::Result<()> {
+        let _saving = self.saving.lock().await;
         let data = {
             let reader = self.policies.read().await;
             if self.config.pretty_policies_json.is_some() {
@@ -371,6 +384,9 @@ impl PolicyStorage {
                 serde_json::to_vec(&*reader)?
             }
         };
+        if fs::read(&self.path).await.is_ok_and(|old| old == data) {
+            return Ok(());
+        }
         let tmp_path = self.path.with_extension("json.tmp");
         // policy passwords are in this file, so keep it private to the service account
         let mut f = fs::OpenOptions::new()
@@ -422,6 +438,7 @@ impl PolicyStorage {
                 Err(ns_error())
             };
         };
+        let rollback_guard = self.rollbacks.clone().read_owned().await;
         // no await while holding it, so it's never held for long
         let mut writer = self.policies.write().await;
         let Some(PolicyConfig { password, inner }) = writer.get_mut(&ns) else {
@@ -460,6 +477,7 @@ impl PolicyStorage {
                     ),
                     Some(RollbackHandle {
                         committed: false,
+                        rollback_guard: Some(rollback_guard),
                         key: ns.clone(),
                         policy_storage: self.clone(),
                         counter: Counter::SharedVaults,
@@ -536,6 +554,7 @@ impl PolicyStorage {
                 Err(ns_error())
             };
         };
+        let rollback_guard = self.rollbacks.clone().read_owned().await;
         // no await while holding it, so it's never held for long
         let mut writer = self.policies.write().await;
         let Some(PolicyConfig { password, inner }) = writer.get_mut(&ns) else {
@@ -566,6 +585,7 @@ impl PolicyStorage {
                     max_data_size: data.max_data_size,
                     rollback: Some(RollbackHandle {
                         committed: false,
+                        rollback_guard: Some(rollback_guard),
                         key: ns.clone(),
                         policy_storage: self.clone(),
                         counter: Counter::Accounts,

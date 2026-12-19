@@ -29,6 +29,7 @@ mod rate_limit;
 mod routes;
 mod server_policy;
 mod shared_vaults;
+mod snapshot;
 
 /// Where boot key release requests are kept, if not with the data (as under
 /// `cargo run`): `PASSMAN_BOOT_REQUESTS_DIR`, else `boot-requests` in the
@@ -139,6 +140,9 @@ async fn main() -> anyhow::Result<()> {
     if !app_state.push.enabled() {
         println!("Push notifications are off (set PushContact in config.json)");
     }
+    if let Some(dir) = std::env::var_os("PASSMAN_CAPTURE_DIR") {
+        snapshot::start(app_state.clone(), base_dir.clone(), dir.into()).await?;
+    }
     let sweeper = {
         let app_state = app_state.clone();
         tokio::spawn(async move {
@@ -154,6 +158,7 @@ async fn main() -> anyhow::Result<()> {
         App::new()
             .app_data(app_state.clone())
             .app_data(frontend_mode.clone())
+            .wrap(middleware::from_fn(snapshot::gate))
             .wrap(middleware::from_fn(rate_limit::middleware))
             .wrap(
                 DefaultHeaders::new()
