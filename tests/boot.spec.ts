@@ -115,7 +115,8 @@ test.describe("Boot key release", () => {
             : "not this time",
         ),
     );
-    await registerAndLogin(page, uniqueUsername());
+    const owner=uniqueUsername();
+    await registerAndLogin(page, owner);
 
     // a 512-bit disk key in a table
     const cell = await keyTable(page);
@@ -235,6 +236,64 @@ test.describe("Boot key release", () => {
     const audit = page.locator(".pm-modal table");
     for (const event of ["registered", "request", "approved", "delivered", "updated", "denied"])
       await expect(audit).toContainText(event);
+    // A portable enrollment must retain the VK already pinned by the UKI.
+    await page.click(".pm-modal button[name='close']");
+    await page.click("#shared-vaults button[name='setup-sharing']");
+    await page.fill("#shared-vaults input[name='shared-name']", "Infrastructure");
+    await page.click("#shared-vaults button:has-text('Create shared vault')");
+    await expect(page.locator(".pm-shared-name")).toHaveText("Infrastructure");
+    await page.click("details[name='import-export'] summary");
+    const panel = page.locator("details[name='import-export']");
+    await panel.locator("input[name=machine]").check();
+    await expect(panel.locator("input[name=table]")).not.toBeChecked();
+    await panel.locator("select").selectOption({ label: "Infrastructure" });
+    await panel.getByText("Copy selection to shared vault").click();
+    await expect(panel.locator("[name=backup-status]")).toContainText(
+      "Copied selection",
+    );
+    await panel.locator("input[name=backup-pass]").fill(PASSWORD);
+    await panel.locator("input[name=backup-pass-confirm]").fill(PASSWORD);
+    const transfer = page.waitForEvent("download");
+    await panel.locator("[name=download-selection]").click();
+    const file = path.join(dir, "transfer.passman");
+    await (await transfer).saveAs(file);
+    await panel.locator("input[name=backup-pass]").fill(PASSWORD);
+    await panel.locator("input[name=backup-pass-confirm]").fill(PASSWORD);
+    const full = page.waitForEvent("download");
+    await panel.locator("[name=download-backup]").click();
+    const backup = path.join(dir, "full.passman");
+    await (await full).saveAs(backup);
+    await panel.locator("[name=import-file]").setInputFiles(backup);
+    await panel.locator("[name=import-pass]").fill(PASSWORD);
+    await panel.locator("[name=unlock-import]").click();
+    await expect(panel.locator("[name=restore]")).toBeVisible();
+    await expect(panel.locator("[name=import-preview]")).toContainText("1 table");
+    await expect(panel.locator("[name=shared-copy]")).toHaveCount(1);
+    await expect(panel.locator("[name=enrollment]")).toHaveValue(machineId);
+    await page.goto(START);
+    await page.waitForLoadState("networkidle");
+    await page.fill("#login-username", owner);
+    await page.fill("#login-password", PASSWORD);
+    await page.click("#login input[name='submit']");
+    await expect(page.locator(".pm-shared-tables")).toContainText(machineId);
+    await registerAndLogin(page, uniqueUsername());
+    await page.click("details[name='import-export'] summary");
+    await panel.locator("[name=import-file]").setInputFiles(file);
+    await panel.locator("[name=import-pass]").fill(PASSWORD);
+    await panel.locator("[name=unlock-import]").click();
+    await expect(panel.locator("[name=import-preview]")).toContainText(
+      "0 tables",
+    );
+    await panel.locator("[name=enrollment]").check();
+    await saved(page, () => panel.locator("[name=confirm-import]").click());
+    await page.click("button[name=refresh-requests]");
+    await machine.locator("summary").click();
+    await expect(machine).toContainText("NOT in this vault");
+    const restored = page.waitForEvent("download");
+    await machine.locator("[name=download-vk]").click();
+    expect(await readFile(await (await restored).path())).toEqual(
+      await readFile(vk),
+    );
   });
 
   test("a key pair signs files and exports its certificate", async ({

@@ -71,6 +71,36 @@ server). The vault is encrypted with XChaCha20-Poly1305 and carries a revision
 number, so a device that has seen a version refuses an older one from the
 server.
 
+## Personal backups and transfers
+
+In **Import & Export**, download a full encrypted backup with a separate,
+strong passphrase. It includes the personal vault's tables, history (including
+deleted values), revision, sharing identity and contacts, machine policies and
+private release keys. It also captures the current contents and current-epoch
+history of accepted shared vaults loaded on this device. Let sharing finish
+syncing first. Keep the file and password accessible independently of Passman.
+
+For full personal recovery, use the same username and namespace in an empty
+account, select the file, unlock it and explicitly choose full restore. Only
+use a trusted backup of your own account. The next save advances the revision.
+Check the save status and sign in again. Recover shared tables and enrollments
+as personal copies separately. This doesn't recreate shared memberships,
+archived epochs, server-side machine registrations, audit logs or credentials.
+For whole-server recovery use [deployment backups](deploy/README.md).
+
+For manual transfer, check individual tables or machines and download an
+encrypted selection. Machine transfers include the private release key.
+Select the tables containing the matching disk keys separately. Plain JSON
+exports are limited to checked tables and expose all their secrets. Imports
+add independent copies. Check the desired enrollments in the preview.
+Duplicate machine IDs stop the import. Older encrypted table files still work.
+
+To share, choose a writable shared vault and copy the checked items. Use
+**Refresh choices** after changes. All members can retain the private keys.
+Upgrade all writers before sharing machines, since older clients can drop
+enrollments when rewriting a shared vault. Review the
+[boot release limitations](docs/boot-release.md#limitations).
+
 ## Keys in the vault
 
 Besides passwords, MFA keys and passkeys, a password cell can hold:

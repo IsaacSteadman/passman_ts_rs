@@ -225,6 +225,7 @@ test.describe("Import & Export", () => {
     await chooseFile(page, "chrome.csv", CHROME_CSV);
     await confirmImport(page);
 
+    await panel(page).locator("input[name=table]").check();
     let warned = "";
     page.once("dialog", (dialog) => {
       warned = dialog.message();

@@ -1,8 +1,12 @@
+import { boot_check_policy, boot_signing_public } from "passman_crypto";
+import { identityBundle } from "./sharingCrypto";
 // Moving tables in and out of the vault: encrypted backups, unencrypted
 // exports, and CSV files from other password managers. Imported files are
 // untrusted, so their contents are checked before they reach the vault.
 
 import type {
+  BootMachine,
+  VaultRoot,
   LinkCellData,
   PassTableColumn,
   PassTableData,
@@ -11,6 +15,8 @@ import type {
 import { isKeyCellType, validKeyCell } from "./keyCells";
 import { decodePasskey, passkeyCell } from "./passkeys";
 import {
+  fromBase64Url,
+  toBase64Url,
   SALT_LEN,
   decryptBlob,
   deriveKey,
@@ -33,7 +39,7 @@ interface ExportDocument {
 }
 
 /** Version 1: the key is Argon2id (the app's parameters) of the password
- *  with `salt`; `data` is an XChaCha20-Poly1305 blob of an export document. */
+ *  with `salt`; `data` is an XChaCha20-Poly1305 blob of a snapshot or a legacy export document. */
 interface BackupFile {
   format: typeof BACKUP_FORMAT;
   version: 1;
@@ -52,14 +58,90 @@ export function exportTables(tables: PassTableData[]): string {
   return JSON.stringify(doc, null, 2);
 }
 
-export function encryptBackup(
-  tables: PassTableData[],
-  password: string,
-): string {
+export interface Snapshot {
+  vault: VaultRoot;
+  account?: { username: string; serverNs: string | null };
+  shared?: { name: string; vault: VaultRoot }[];
+}
+
+export function validateMachines(machines: BootMachine[]): void {
+  const ids = new Set<string>();
+  if (!Array.isArray(machines)) throw new ImportError("Invalid machine list.");
+  for (const m of machines) {
+    try {
+      boot_check_policy(JSON.stringify(m.policy));
+      if (
+        typeof m.vkSecret !== "string" ||
+        toBase64Url(boot_signing_public(fromBase64Url(m.vkSecret))) !==
+          m.policy.vkPublicKey ||
+        ids.has(m.policy.machineId) ||
+        typeof m.created !== "string" ||
+        typeof m.updated !== "string" ||
+        (m.ekCertificates !== undefined &&
+          (!Array.isArray(m.ekCertificates) ||
+            !m.ekCertificates.every((c) => typeof c === "string")))
+      )
+        throw new Error();
+      ids.add(m.policy.machineId);
+    } catch {
+      throw new ImportError(
+        "Invalid or duplicate enrollment, or mismatched release key.",
+      );
+    }
+  }
+}
+
+function checkSnapshot(v: VaultRoot): void {
+  if (
+    !Array.isArray(v.tables) ||
+    !Array.isArray(v.history) ||
+    v.history.some(
+      (h) =>
+        !isRecord(h) ||
+        typeof h.kind !== "string" ||
+        typeof h.timestamp !== "string" ||
+        typeof h.tableId !== "string",
+    ) ||
+    (v.revision !== undefined &&
+      (!Number.isSafeInteger(v.revision) ||
+        v.revision < 0 ||
+        v.revision >= Number.MAX_SAFE_INTEGER))
+  )
+    throw new ImportError("Invalid vault metadata.");
+  const ids = new Set<string>();
+  v.tables.forEach((t, i) => {
+    const checked = parseTable(t, i);
+    if (
+      !Array.isArray(t.rowIds) ||
+      (t.columns.length && t.rowIds.length !== checked.rowIds.length)
+    )
+      throw new ImportError("Invalid row IDs.");
+    for (const id of [t.id, ...t.rowIds, ...t.columns.map((c) => c.id)]) {
+      if (typeof id !== "string" || !id || ids.has(id))
+        throw new ImportError("Invalid or duplicate ID.");
+      ids.add(id);
+    }
+  });
+  if (v.boot !== undefined) validateMachines(v.boot.machines);
+  if (v.sharing !== undefined) {
+    if (
+      !isRecord(v.sharing.contacts) ||
+      typeof v.sharing.identitySecret !== "string"
+    )
+      throw new ImportError("Invalid sharing identity.");
+    identityBundle(v.sharing.identitySecret);
+  }
+}
+
+export function encryptBackup(snapshot: Snapshot, password: string): string {
+  checkSnapshot(snapshot.vault);
+  snapshot.shared?.forEach((s) => checkSnapshot(s.vault));
   const salt = crypto.getRandomValues(new Uint8Array(SALT_LEN));
   const data = encryptBlob(
     deriveKey(password, salt),
-    new TextEncoder().encode(exportTables(tables)),
+    new TextEncoder().encode(
+      JSON.stringify({ format: "passman-snapshot", version: 1, ...snapshot }),
+    ),
   );
   const backup: BackupFile = {
     format: BACKUP_FORMAT,
@@ -67,7 +149,12 @@ export function encryptBackup(
     salt: toBase64(salt),
     data: toBase64(data),
   };
-  return JSON.stringify(backup);
+  const file = JSON.stringify(backup);
+  if (file.length > MAX_IMPORT_BYTES)
+    throw new ImportError(
+      "Backup exceeds the import limit. Export smaller selections.",
+    );
+  return file;
 }
 
 export class ImportError extends Error {}
@@ -76,7 +163,7 @@ export class ImportError extends Error {}
  *  its password first. */
 export type ImportSource =
   | { kind: "tables"; tables: PassTableData[]; warnings: string[] }
-  | { kind: "backup"; unlock(password: string): PassTableData[] };
+  | { kind: "backup"; unlock(password: string): Snapshot };
 
 export async function readImportFile(file: File): Promise<ImportSource> {
   if (file.size > MAX_IMPORT_BYTES)
@@ -119,12 +206,27 @@ function fromJson(parsed: unknown): ImportSource {
         } catch {
           throw new ImportError("Wrong backup password, or a damaged backup.");
         }
-        const source = fromJson(
-          JSON.parse(new TextDecoder().decode(plaintext)),
-        );
+        const doc = JSON.parse(new TextDecoder().decode(plaintext));
+        if (doc?.format === "passman-snapshot") {
+          if (doc.version !== 1)
+            throw new ImportError("Unsupported backup version.");
+          const snapshot = doc as Snapshot;
+          checkSnapshot(snapshot.vault);
+          if (snapshot.shared !== undefined) {
+            if (!Array.isArray(snapshot.shared))
+              throw new ImportError("Invalid shared vault list.");
+            for (const item of snapshot.shared) {
+              if (typeof item.name !== "string")
+                throw new ImportError("Invalid shared vault name.");
+              checkSnapshot(item.vault);
+            }
+          }
+          return snapshot;
+        }
+        const source = fromJson(doc);
         if (source.kind !== "tables")
           throw new ImportError("This backup is damaged.");
-        return source.tables;
+        return { vault: { tables: source.tables, history: [] } };
       },
     };
   }

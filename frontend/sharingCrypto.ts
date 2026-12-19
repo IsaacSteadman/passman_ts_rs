@@ -78,6 +78,7 @@ export interface VerifiedRecord {
  *  the current epoch's history (encrypted separately, so past epochs'
  *  history can be kept without their tables). */
 export interface SharedContent {
+  boot?: import("./PassTable").BootData;
   name: string;
   tables: PassTableData[];
   history: HistoryEntry[];
@@ -289,6 +290,7 @@ export function tablesPlaintext(content: SharedContent): string {
   return JSON.stringify({
     name: content.name,
     tables: content.tables,
+    boot: content.boot,
     minHistory: content.minHistory,
   });
 }
@@ -362,6 +364,7 @@ export function decryptVersion(
   const parsed = JSON.parse(tablesJson) as {
     name: string;
     tables: PassTableData[];
+    boot?: SharedContent["boot"];
     minHistory?: number;
   };
   return {
@@ -370,6 +373,7 @@ export function decryptVersion(
     content: {
       name: parsed.name,
       tables: parsed.tables,
+      boot: parsed.boot,
       minHistory: parsed.minHistory,
       history: JSON.parse(
         decoder.decode(decryptBlob(keys.history, history)),

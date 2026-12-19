@@ -257,6 +257,7 @@ function mergeContent(
   const content: sc.SharedContent = {
     name,
     tables: merged.tables,
+    boot: merged.boot,
     history: merged.history,
   };
   if (minHistory != null) content.minHistory = minHistory;
@@ -894,6 +895,7 @@ export class SharedVault {
       const content: sc.SharedContent = {
         name: this.synced.content.name,
         tables: this.synced.content.tables,
+        boot: this.synced.content.boot,
         minHistory: this.synced.content.minHistory,
         history: [],
       };

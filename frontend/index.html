@@ -681,12 +681,11 @@
           <div class="pm-chg-pass-body">
             <form name="backup">
               <p class="pm-device-status">
-                <strong>Encrypted backup.</strong> Your tables (not the history)
-                in a file protected by a password you choose, including key
-                cells such as disk keys. It can be imported into any Passman
-                account. Boot key release machines (and their release keys)
-                aren't in it: after restoring, enroll them again and put the
-                new release key in their boot images.
+                <strong>Encrypted backup.</strong> Includes your personal vault,
+                deleted values in history, sharing identity, machine release keys
+                and copies of loaded, accepted shared vaults. Check shared vaults
+                have synced first. Server settings and other accounts are
+                excluded.
               </p>
               <div class="pm-form-field">
                 <label for="backup-pass">Backup password</label>
@@ -712,15 +711,38 @@
                   name="download-backup"
                   class="pm-btn pm-btn-primary"
                 >
-                  Download encrypted backup
+                  Download full encrypted backup
                 </button>
               </div>
+              <fieldset name="selection">
+                <legend>Choose items for transfer</legend>
+                <p>
+                  Encrypted transfers contain only checked tables and enrollments.
+                  Enrollments include private release keys. Select disk key tables
+                  separately. Plain JSON exports only checked tables.
+                </p>
+                <div name="choices"></div>
+                <button
+                  type="button"
+                  name="refresh-selection"
+                  class="pm-btn pm-btn-ghost"
+                >
+                  Refresh choices
+                </button>
+                <button
+                  type="submit"
+                  name="download-selection"
+                  class="pm-btn pm-btn-ghost"
+                >
+                  Download encrypted selection
+                </button>
+              </fieldset>
               <p name="backup-status" class="pm-chg-pass-status"></p>
             </form>
 
             <div class="pm-device-subsection">
               <p class="pm-device-status">
-                <strong>Unencrypted export.</strong> Your tables as JSON, for
+                <strong>Unencrypted export.</strong> Checked tables as JSON, for
                 moving to another app. Anyone with the file can read every
                 password in it.
               </p>
@@ -739,7 +761,7 @@
               <p class="pm-device-status">
                 <strong>Import.</strong> A Passman backup or export, or a CSV
                 file exported from Bitwarden, 1Password, Chrome, Firefox or
-                Safari. Entries are added as new tables; nothing is replaced.
+                Safari. Imports add copies by default. Review machine identities before importing.
               </p>
               <div class="pm-form-field">
                 <label for="import-file">File</label>

@@ -5,6 +5,8 @@
 import type { Session } from "./contentArea";
 import { listSharedVaults } from "./deviceStore";
 import {
+  type VaultRoot,
+  type BootMachine,
   type HistoryEntry,
   type PassTableCallbacks,
   type PassTableData,
@@ -12,6 +14,7 @@ import {
   type SharingData,
   renderPassTable,
 } from "./PassTable";
+import { validateMachines, prepareForVault } from "./vaultTransfer";
 import { renderHistoryList } from "./historyList";
 import { historyKey, withoutEntries } from "./merge";
 import {
@@ -37,6 +40,9 @@ import {
 
 export interface SharedVaultsPanelHandle {
   /** Loads the shared vaults (after unlocking). */
+  snapshots(): { name: string; vault: VaultRoot }[];
+  destinations(): { id: string; name: string }[];
+  share(id: string, selection: VaultRoot): Promise<void>;
   show(): void;
   /** Forgets the keys and decrypted vaults (on locking). */
   clear(): void;
@@ -53,6 +59,7 @@ export interface SharedVaultsDeps {
   /** The account's id on this device if it's remembered. */
   cacheAccount: () => string | null;
   /** Adds tables to the user's own vault. */
+  copyMachine: (machine: BootMachine) => Promise<boolean>;
   copyToOwnVault: (tables: PassTableData[]) => Promise<void>;
 }
 
@@ -718,6 +725,9 @@ export function initSharedVaultsPanel(
       }
     }
 
+    redrawContents() {
+      this.renderTables(!this.vault.canWrite());
+    }
     private renderTables(readOnly: boolean): void {
       const { vault } = this;
       const data = vault.data;
@@ -748,6 +758,63 @@ export function initSharedVaultsPanel(
       data.tables.forEach((table) => renderTable(table, null));
       if (data.tables.length === 0 && readOnly)
         this.tablesDiv.append(el("p", "pm-empty-note", "No tables yet."));
+      for (const machine of data.boot?.machines ?? []) {
+        const id = machine.policy.machineId;
+        const row = el("div", "pm-device-actions");
+        const copy = el(
+          "button",
+          "pm-btn pm-btn-ghost",
+          "Copy enrollment " + id + " to my vault",
+        );
+        copy.type = "button";
+        copy.onclick = async () => {
+          if (
+            !confirm(
+              "Copy " +
+                id +
+                " and its private release key? Verify the policy independently before registering. The server owner does not change.",
+            )
+          )
+            return;
+          try {
+            validateMachines([machine]);
+            const saved = await deps.copyMachine(machine);
+            alert(
+              saved
+                ? "Copied. Review Boot Key Release after signing in again."
+                : "Not saved on the server yet.",
+            );
+          } catch (e) {
+            alert(String(e));
+          }
+        };
+        row.append(copy);
+        if (!readOnly) {
+          const remove = el(
+            "button",
+            "pm-btn pm-btn-ghost",
+            "Remove enrollment",
+          );
+          remove.type = "button";
+          remove.onclick = () => {
+            if (
+              !confirm(
+                "Remove " +
+                  id +
+                  "? Existing copies still work. Rotate the release key to revoke access.",
+              )
+            )
+              return;
+            data.boot = {
+              machines: data.boot?.machines.filter((m) => m !== machine) ?? [],
+            };
+            this.renderTables(false);
+            void vault.save();
+          };
+          row.append(remove);
+        }
+        this.tablesDiv.append(row);
+      }
       if (readOnly) return;
       const addButton = el("button", "pm-add-btn");
       addButton.type = "button";
@@ -1049,7 +1116,48 @@ export function initSharedVaultsPanel(
     }
   }
 
+  function active() {
+    return Array.from(cards.values()).filter(
+      ({ vault }) => !vault.removed && !vault.pending && vault.isAccepted(),
+    );
+  }
   return {
+    snapshots: () =>
+      active().map(({ vault }) => ({
+        name: vault.data.name,
+        vault: vault.data,
+      })),
+    destinations: () =>
+      active()
+        .filter(({ vault }) => vault.canWrite())
+        .map(({ vault }) => ({ id: vault.id, name: vault.data.name })),
+    async share(id, selection) {
+      const card = active().find((c) => c.vault.id === id);
+      if (!card || !card.vault.canWrite())
+        throw new Error("Shared vault unavailable or read-only.");
+      const { vault } = card;
+      const machines = [
+        ...(vault.data.boot?.machines ?? []),
+        ...structuredClone(selection.boot?.machines ?? []),
+      ];
+      validateMachines(machines);
+      const added = prepareForVault(
+        selection.tables,
+        vault.data.tables.map((t) => t.name),
+      );
+      if (machines.length) vault.data.boot = { machines };
+      vault.data.tables.push(...added);
+      for (const t of added)
+        vault.data.history.push({
+          kind: "table-add",
+          timestamp: new Date().toISOString(),
+          tableId: t.id,
+          tableName: t.name,
+        });
+      vault.data.history = vault.data.history.slice(-100);
+      card.redrawContents();
+      await vault.save();
+    },
     show(): void {
       renderIdentity();
       if (deps.getSharing() == null) {

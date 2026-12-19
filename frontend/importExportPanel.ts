@@ -1,8 +1,9 @@
 // The Import & Export section: encrypted backups, unencrypted exports and
 // importing files (see vaultTransfer.ts).
 
-import type { HistoryEntry, PassTableData } from "./PassTable";
+import type { HistoryEntry, VaultRoot } from "./PassTable";
 import {
+  type Snapshot,
   ImportError,
   countEntries,
   encryptBackup,
@@ -17,7 +18,11 @@ export interface ImportExportPanelHandle {
 }
 
 export function initImportExportPanel(
-  getTables: () => PassTableData[] | null,
+  getVault: () => VaultRoot | null,
+  account: () => Snapshot["account"],
+  shared: () => NonNullable<Snapshot["shared"]>,
+  share: (id: string, selection: VaultRoot) => Promise<void>,
+  destinations: () => { id: string; name: string }[],
   recordChanges: (entries: HistoryEntry[]) => Promise<void>,
   suspendAutoLock: (task: () => Promise<void>) => Promise<void>,
 ): ImportExportPanelHandle {
@@ -38,12 +43,97 @@ export function initImportExportPanel(
   );
   const backupStatus = field<HTMLElement>("[name='backup-status']");
 
+  const choices = field<HTMLElement>("[name=choices]");
+  const dest = document.createElement("select");
+  dest.setAttribute("aria-label", "Destination shared vault");
+  const shareButton = document.createElement("button");
+  shareButton.type = "button";
+  shareButton.className = "pm-btn pm-btn-ghost";
+  shareButton.textContent = "Copy selection to shared vault";
+  field("fieldset[name=selection]").append(dest, shareButton);
+  function refresh() {
+    choices.replaceChildren();
+    function add(kind: string, id: string, name: string) {
+      const label = document.createElement("label");
+      label.style.display = "block";
+      const check = document.createElement("input");
+      check.type = "checkbox";
+      check.name = kind;
+      check.value = id;
+
+      label.append(check, " " + name);
+      choices.append(label);
+    }
+    const v = getVault();
+    for (const t of v?.tables ?? []) add("table", t.id, t.name);
+    for (const m of v?.boot?.machines ?? [])
+      add(
+        "machine",
+        m.policy.machineId,
+        "Machine " + m.policy.machineId + " (private release key)",
+      );
+    dest.replaceChildren(
+      new Option("Choose shared vault", ""),
+      ...destinations().map((d) => new Option(d.name, d.id)),
+    );
+  }
+  details.addEventListener("toggle", () => {
+    if (details.open) refresh();
+  });
+  field("[name=refresh-selection]").addEventListener("click", refresh);
+  function selection(v: VaultRoot): VaultRoot {
+    const form = new FormData(backupForm);
+    const machines =
+      v.boot?.machines.filter((m) =>
+        form.getAll("machine").includes(m.policy.machineId),
+      ) ?? [];
+    return {
+      tables: v.tables.filter((t) => form.getAll("table").includes(t.id)),
+      history: [],
+      boot: { machines },
+    };
+  }
+  shareButton.onclick = async () => {
+    const v = getVault();
+    if (!v) return;
+    const items = selection(v);
+    if (!dest.value || (!items.tables.length && !items.boot?.machines.length)) {
+      backupStatus.textContent =
+        "Select items and a writable shared vault. Refresh choices if needed.";
+      return;
+    }
+    if (
+      !confirm(
+        `Copy tables [${items.tables.map((t) => t.name).join(", ")}] and private machine release keys [${items.boot?.machines.map((m) => m.policy.machineId).join(", ")}] to ${dest.selectedOptions[0].text}? All members can keep copies permanently, even after removal. Disk keys are included only in selected tables.`,
+      )
+    )
+      return;
+    shareButton.disabled = true;
+    try {
+      await share(dest.value, items);
+      backupStatus.textContent =
+        "Copied selection. Check sync status in Shared Vaults.";
+    } catch (e) {
+      backupStatus.textContent = String(e);
+    } finally {
+      shareButton.disabled = false;
+    }
+  };
   backupForm.addEventListener("submit", async (event) => {
     event.preventDefault();
-    const tables = getTables();
-    if (tables == null) return;
-    if (tables.length === 0) {
-      backupStatus.textContent = "There's nothing to back up yet.";
+    const vault = getVault();
+    if (!vault) return;
+    const partial =
+      event.submitter?.getAttribute("name") === "download-selection";
+    const snapshot: Snapshot = partial
+      ? { vault: selection(vault) }
+      : { vault, account: account(), shared: shared() };
+    if (
+      partial &&
+      !snapshot.vault.tables.length &&
+      !snapshot.vault.boot?.machines.length
+    ) {
+      backupStatus.textContent = "Select tables or machines first.";
       return;
     }
     if (!backupPass.value) {
@@ -58,9 +148,10 @@ export function initImportExportPanel(
     backupStatus.textContent = "Encrypting…";
     try {
       await nextFrame(); // show the status: deriving the key takes a moment
+      if (getVault() !== vault || !backupPass.value) return;
       download(
-        `passman-backup-${today()}.passman`,
-        encryptBackup(tables, backupPass.value),
+        `passman-${partial ? "selection" : "backup"}-${today()}.passman`,
+        encryptBackup(snapshot, backupPass.value),
         "application/octet-stream",
       );
       backupPass.value = backupConfirm.value = "";
@@ -77,8 +168,19 @@ export function initImportExportPanel(
   field<HTMLButtonElement>("button[name='download-export']").addEventListener(
     "click",
     () => {
-      const tables = getTables();
-      if (tables == null) return;
+      const vault = getVault();
+      if (!vault) return;
+      const selected = selection(vault);
+      if (selected.boot?.machines.length) {
+        backupStatus.textContent =
+          "Use encrypted selection to transfer machine keys.";
+        return;
+      }
+      const tables = selected.tables;
+      if (!tables.length) {
+        backupStatus.textContent = "Select tables first.";
+        return;
+      }
       if (
         !confirm(
           "This file won't be encrypted: anyone who gets it can read all your passwords. Delete it once you've imported it elsewhere.\n\nDownload it?",
@@ -107,9 +209,9 @@ export function initImportExportPanel(
   const importStatus = field<HTMLElement>("[name='import-status']");
 
   /** A backup waiting for its password. */
-  let unlockBackup: ((password: string) => PassTableData[]) | null = null;
+  let unlockBackup: ((password: string) => Snapshot) | null = null;
   /** Tables read from the file, waiting to be confirmed. */
-  let pending: PassTableData[] | null = null;
+  let pending: Snapshot | null = null;
 
   function resetImport(): void {
     unlockBackup = null;
@@ -127,16 +229,17 @@ export function initImportExportPanel(
       el.hidden = true;
   }
 
-  function showPreview(tables: PassTableData[], warnings: string[]): void {
+  function showPreview(snapshot: Snapshot, warnings: string[]): void {
+    const { tables, boot } = snapshot.vault;
     unlockBackup = null;
     importPass.value = "";
     unlockField.hidden = unlockButton.hidden = true;
-    if (tables.length === 0) {
+    if (!tables.length && !boot?.machines.length && !snapshot.account) {
       importStatus.textContent = "The file has nothing to import.";
       resetImport();
       return;
     }
-    pending = tables;
+    pending = snapshot;
     const entries = countEntries(tables);
     const summary = document.createElement("p");
     summary.textContent = `${entries} ${entries === 1 ? "entry" : "entries"} in ${tables.length} ${tables.length === 1 ? "table" : "tables"}:`;
@@ -147,6 +250,49 @@ export function initImportExportPanel(
       names.append(item);
     }
     preview.replaceChildren(summary, names);
+    function option(name: string, text: string, value = "on") {
+      const label = document.createElement("label");
+      label.style.display = "block";
+      const input = document.createElement("input");
+      input.type = "checkbox";
+      input.name = name;
+      input.value = value;
+      label.append(input, " " + text);
+      preview.append(label);
+    }
+    if (snapshot.account)
+      option(
+        "skip-personal",
+        "Skip personal tables when recovering shared copies",
+      );
+    const a = account();
+    if (
+      snapshot.account &&
+      a &&
+      snapshot.account.username === a.username &&
+      snapshot.account.serverNs === a.serverNs
+    )
+      option(
+        "restore",
+        "Restore full personal vault into this empty account, including history, sharing identity and all machine release keys. Only restore your own trusted backup.",
+      );
+    for (const m of boot?.machines ?? [])
+      option(
+        "enrollment",
+        "Import " + m.policy.machineId + " including its private release key",
+        m.policy.machineId,
+      );
+    snapshot.shared?.forEach((item, i) =>
+      option(
+        "shared-copy",
+        "Recover personal copies of tables and machine keys from " + item.name,
+        String(i),
+      ),
+    );
+    if (boot?.machines.length)
+      warnings.push(
+        "Review machine policies and disk keys before using Update server in Boot Key Release. Existing server ownership is unchanged.",
+      );
     for (const warning of warnings) {
       const p = document.createElement("p");
       p.className = "pm-import-warning";
@@ -169,15 +315,22 @@ export function initImportExportPanel(
     unlockBackup = null;
     pending = null;
     preview.hidden = importButton.hidden = true;
+    importPass.value = "";
+    unlockField.hidden = unlockButton.hidden = true;
+    preview.replaceChildren();
     if (file == null) return;
     try {
       const source = await readImportFile(file);
+      if (fileInput.files?.[0] !== file) return;
       if (source.kind === "backup") {
         unlockBackup = source.unlock;
         unlockField.hidden = unlockButton.hidden = cancelButton.hidden = false;
         importPass.focus();
       } else {
-        showPreview(source.tables, source.warnings);
+        showPreview(
+          { vault: { tables: source.tables, history: [] } },
+          source.warnings,
+        );
       }
     } catch (e) {
       resetImport();
@@ -205,16 +358,76 @@ export function initImportExportPanel(
       }
       return;
     }
-    const current = getTables();
+    const current = getVault();
     if (pending == null || current == null) return;
+    const form = new FormData(importForm);
+    const { vault } = pending;
+    if (form.has("restore")) {
+      if (
+        current.tables.length ||
+        current.history.length ||
+        current.boot?.machines.length ||
+        current.sharing
+      ) {
+        importStatus.textContent =
+          "Full restore requires an empty account without a sharing identity.";
+        return;
+      }
+      if (form.has("shared-copy") || form.has("skip-personal")) {
+        importStatus.textContent =
+          "Recover shared copies separately after restoring.";
+        return;
+      }
+      if (
+        !confirm(
+          "Restore all personal data and private identities from this trusted backup? Check for outdated or revoked machines before updating the server.",
+        )
+      )
+        return;
+      current.tables = vault.tables;
+      current.history = vault.history;
+      current.boot = vault.boot;
+      current.sharing = vault.sharing;
+      current.revision = Math.max(current.revision ?? 0, vault.revision ?? 0);
+      resetImport();
+      refresh();
+      await recordChanges([]);
+      importStatus.textContent =
+        "Imported personal vault. Check save status and sign in again to refresh sharing and boot settings.";
+      return;
+    }
+    const copies =
+      pending.shared?.filter((_, i) =>
+        form.getAll("shared-copy").includes(String(i)),
+      ) ?? [];
+    const machines = [
+      ...(vault.boot?.machines ?? []).filter((m) =>
+        form.getAll("enrollment").includes(m.policy.machineId),
+      ),
+      ...copies.flatMap((c) => c.vault.boot?.machines ?? []),
+    ];
+    const all = [...(current.boot?.machines ?? []), ...machines];
+    if (new Set(all.map((m) => m.policy.machineId)).size !== all.length) {
+      importStatus.textContent = "Duplicate machine ID. No changes made.";
+      return;
+    }
     const added = prepareForVault(
-      pending,
-      current.map((table) => table.name),
+      [
+        ...(form.has("skip-personal") ? [] : vault.tables),
+        ...copies.flatMap((c) => c.vault.tables),
+      ],
+      current.tables.map((table) => table.name),
     );
+    if (!added.length && !machines.length) {
+      importStatus.textContent = "Choose something to import.";
+      return;
+    }
+    if (machines.length) current.boot = { machines: all };
     const entries = countEntries(added);
-    current.push(...added);
+    current.tables.push(...added);
+    refresh();
     resetImport();
-    importStatus.textContent = `Imported ${entries} ${entries === 1 ? "entry" : "entries"}. To undo, revert "Added table" in History.`;
+    importStatus.textContent = `Imported ${entries} ${entries === 1 ? "entry" : "entries"}. ${machines.length} machines imported. Review Boot Key Release after signing in again.`;
     const timestamp = new Date().toISOString();
     await recordChanges(
       added.map((table) => ({
@@ -236,6 +449,8 @@ export function initImportExportPanel(
       resetImport();
       backupPass.value = backupConfirm.value = "";
       backupStatus.textContent = importStatus.textContent = "";
+      choices.replaceChildren();
+      dest.replaceChildren();
       details.open = false;
     },
   };

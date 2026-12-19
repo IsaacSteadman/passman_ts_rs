@@ -260,10 +260,20 @@ runs through enrolling, approving, a PCR change and denying with it.
 
 ## Limitations
 
-- **Backups.** Encrypted backups and exports hold the tables (so the disk
-  keys) but not the enrolled machines and their release keys. After
-  restoring into a new account, enroll each machine again and put its new
-  VK public key in its boot image.
+- **Recovery.** A full encrypted personal backup now contains the original
+  release secrets, policies and disk-key tables. Older table-only backups
+  and plain exports lack the release secrets. If those are your only copies,
+  you must re-enroll and update the boot image. After restoring, check the
+  enrolled keys and PCRs against trusted records before using **Update server**
+  on a replacement server. A file cannot establish that it contains the
+  latest policy. Server ownership, audit records and first-request clocks
+  are outside the personal vault. Use the deployment backup for server state.
+- **Sharing.** Copying an enrollment gives recipients the private release key.
+  The current server still routes requests to the registered account. Sharing
+  doesn't grant server approval permissions or change the signed boot image.
+  Removing a member cannot revoke a copied secret. To revoke a release key,
+  replace it and update the trusted public key in the signed boot image.
+  Rotate any disk keys exposed to that member too.
 - **AK isn't proven to be in the TPM.** The enrollment's AK is trusted as the
   owner pastes it (from the machine's console, at install); there's no
   `TPM2_ActivateCredential` exchange with the EK. The EK certificates are

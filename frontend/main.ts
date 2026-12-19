@@ -122,7 +122,16 @@ document.addEventListener("DOMContentLoaded", async () => {
     (entries) => contentHandle.recordChanges(entries),
   );
   const importExportHandle = initImportExportPanel(
-    () => contentHandle.getCurrentData()?.tables ?? null,
+    () => contentHandle.getCurrentData(),
+    () => {
+      const session = contentHandle.getSession();
+      return session
+        ? { username: session.username, serverNs: session.serverNs }
+        : undefined;
+    },
+    () => sharedVaultsHandle.snapshots(),
+    (id, selection) => sharedVaultsHandle.share(id, selection),
+    () => sharedVaultsHandle.destinations(),
     (entries) => contentHandle.recordChanges(entries),
     (task) => contentHandle.suspendAutoLock(task),
   );
@@ -135,6 +144,12 @@ document.addEventListener("DOMContentLoaded", async () => {
       return session && contentHandle.isRemembered()
         ? accountId(session.username, session.serverNs)
         : null;
+    },
+    copyMachine: async (machine) => {
+      const machines = contentHandle.getBoot()?.machines ?? [];
+      if (machines.some((m) => m.policy.machineId === machine.policy.machineId))
+        throw new Error("Machine already exists in your vault.");
+      return contentHandle.setBoot({ machines: [...machines, machine] });
     },
     copyToOwnVault: async (tables) => {
       const current = contentHandle.getCurrentData()?.tables;
