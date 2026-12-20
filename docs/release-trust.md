@@ -113,7 +113,8 @@ signing** to generate it or import an existing 32-byte owner.seed. Save
 the encrypted vault, reopen it and compare the fingerprint before trusting
 the exported owner.pub. Protect any plaintext seed export and restrict it
 to mode 0600 before using the command line. The normal web client supports
-signing. Server-delivered scripts can read the unlocked vault, so use an
+signing after a trust acknowledgment. This warning cannot prevent a hostile
+server from reading a key when you unlock the vault. Use an
 independently trusted client for production keys.
 
 On the trusted build machine prepare the manifest after finalizing the bundle.

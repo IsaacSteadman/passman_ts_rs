@@ -7,6 +7,7 @@ import {
 } from "./sharingCrypto";
 import { fromBase64Url, toBase64Url } from "./passman_crypto_glue";
 import type { Snapshot } from "./vaultTransfer";
+import { nativeBridge } from "./nativeApp";
 import { saveLocal } from "./localFile";
 
 export function releasePanel(snapshot: Snapshot, changed: () => void) {
@@ -19,24 +20,45 @@ export function releasePanel(snapshot: Snapshot, changed: () => void) {
       "A compromised web server could steal your unlocked key. Prefer an independently verified client. Keep a separate encrypted copy of your key.",
     ),
   );
+  const trust = el("input");
+  trust.type = "checkbox";
+  const web = !nativeBridge() && /^https?:$/.test(location.protocol);
+  if (web) {
+    const label = el("label");
+    label.append(trust, "I trust this web client with my release key.");
+    box.append(label);
+  }
   const controls = el("div"),
     result = el("p");
   box.append(controls, result);
-  function action(text: string, fn: () => Promise<void>) {
+  function action(
+    text: string,
+    fn: () => Promise<void>,
+    allowed = () => !web || trust.checked,
+  ) {
     const b = button(text);
+    let busy = false;
+    const refresh = () => {
+      b.disabled = busy || !allowed();
+    };
+    trust.addEventListener("change", refresh);
+    refresh();
     controls.append(b);
     b.onclick = async () => {
-      b.disabled = true;
+      if (busy || !allowed()) return;
+      busy = true;
+      refresh();
       result.textContent = "";
       try {
         await fn();
       } catch (e) {
         result.textContent = String(e);
       } finally {
-        b.disabled = false;
+        busy = false;
+        refresh();
       }
     };
-    return b;
+    return refresh;
   }
   function picker(label: string) {
     const input = el("input");
@@ -62,8 +84,9 @@ export function releasePanel(snapshot: Snapshot, changed: () => void) {
         identityBundle(value);
         snapshot.releaseSeed = value;
         changed();
-        render();
-        result.textContent = "Save the encrypted vault before using this key.";
+        controls.replaceChildren();
+        result.textContent =
+          "Save and reopen the encrypted vault to export or sign with this key.";
       };
       action("Generate release signing key", async () =>
         set(newIdentitySecret()),
@@ -78,14 +101,18 @@ export function releasePanel(snapshot: Snapshot, changed: () => void) {
       const publicFile = picker("Trusted owner.pub");
       const manifest = picker("MANIFEST.json");
       const signature = picker("MANIFEST.sig");
-      action("Verify manifest signature", async () => {
-        const key = await publicFile();
-        release_verify(key, await manifest(), await signature());
-        result.textContent =
-          "Valid owner signature for " +
-          fingerprintOf(key) +
-          ". Verify the complete directory before installing.";
-      });
+      action(
+        "Verify manifest signature",
+        async () => {
+          const key = await publicFile();
+          release_verify(key, await manifest(), await signature());
+          result.textContent =
+            "Valid owner signature for " +
+            fingerprintOf(key) +
+            ". Verify the complete directory before installing.";
+        },
+        () => true,
+      );
       return;
     }
     const pub = new Uint8Array(identityBundle(seed));
@@ -110,46 +137,59 @@ export function releasePanel(snapshot: Snapshot, changed: () => void) {
     const description = el("pre");
     controls.append(description);
     let inspected: Uint8Array | undefined;
-    action("Inspect manifest", async () => {
-      inspected = undefined;
-      sign.disabled = true;
-      const bytes = await manifest();
-      const digest = Array.from(
-        new Uint8Array(await crypto.subtle.digest("SHA-512", bytes)),
-        (b) => b.toString(16).padStart(2, "0"),
-      ).join("");
-      const files = JSON.parse(new TextDecoder().decode(bytes));
-      description.textContent =
-        "SHA-512 " + digest + "\n" + JSON.stringify(files, null, 2);
-      inspected = bytes;
-      sign.disabled = false;
-    });
-    const sign = action("Sign inspected manifest", async () => {
-      const bytes = await manifest();
-      if (
-        !inspected ||
-        bytes.length !== inspected.length ||
-        !bytes.every((b, i) => b === inspected?.[i])
-      )
-        throw new Error("Inspect this manifest first.");
-      if (!confirm("Approve these hashes for deployment with your owner key?"))
-        return;
-      const secret = fromBase64Url(seed);
-      try {
-        const signature = release_sign(secret, bytes);
-        release_verify(pub, bytes, signature);
-        await saveLocal("MANIFEST.sig", new Uint8Array(signature));
-      } finally {
-        secret.fill(0);
-      }
-    });
-    sign.disabled = true;
+    action(
+      "Inspect manifest",
+      async () => {
+        inspected = undefined;
+        refreshSign();
+        const bytes = await manifest();
+        const digest = Array.from(
+          new Uint8Array(await crypto.subtle.digest("SHA-512", bytes)),
+          (b) => b.toString(16).padStart(2, "0"),
+        ).join("");
+        const files = JSON.parse(new TextDecoder().decode(bytes));
+        description.textContent =
+          "SHA-512 " + digest + "\n" + JSON.stringify(files, null, 2);
+        inspected = bytes;
+        refreshSign();
+      },
+      () => true,
+    );
+    const refreshSign = action(
+      "Sign inspected manifest",
+      async () => {
+        const bytes = await manifest();
+        if (
+          !inspected ||
+          bytes.length !== inspected.length ||
+          !bytes.every((b, i) => b === inspected?.[i])
+        )
+          throw new Error("Inspect this manifest first.");
+        if (
+          !confirm("Approve these hashes for deployment with your owner key?")
+        )
+          return;
+        const secret = fromBase64Url(seed);
+        try {
+          const signature = release_sign(secret, bytes);
+          release_verify(pub, bytes, signature);
+          await saveLocal("MANIFEST.sig", new Uint8Array(signature));
+        } finally {
+          secret.fill(0);
+        }
+      },
+      () => !!inspected && (!web || trust.checked),
+    );
     const signature = picker("MANIFEST.sig");
-    action("Verify manifest signature", async () => {
-      release_verify(pub, await manifest(), await signature());
-      result.textContent =
-        "Valid owner signature. Verify the complete directory with passman-release verify before installing.";
-    });
+    action(
+      "Verify manifest signature",
+      async () => {
+        release_verify(pub, await manifest(), await signature());
+        result.textContent =
+          "Valid owner signature. Verify the complete directory with passman-release verify before installing.";
+      },
+      () => true,
+    );
   }
   render();
   return box;

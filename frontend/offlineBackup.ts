@@ -1,4 +1,4 @@
-import { savingNative } from "./localFile";
+import { savingNative, saveLocal } from "./localFile";
 import { directBoot } from "./directBoot";
 import { archive_open } from "passman_crypto";
 import { localEditor, deviceCopies, type DeviceCopy } from "./localVault";
@@ -56,6 +56,17 @@ export function initOfflineBackup() {
   );
   form.before(options);
   let device: DeviceCopy | undefined, secret: Uint8Array | undefined;
+  let sealDraft: (() => string) | undefined;
+  let savingDraft: Promise<void> | undefined;
+  let draftError = false;
+  function offerDownload(encrypted: string) {
+    const recover = button("Download unsaved encrypted draft from this tab");
+    recover.onclick = () =>
+      void saveLocal("unsaved.passman", encrypted).catch((e) => {
+        status.textContent = String(e);
+      });
+    options.prepend(recover);
+  }
   let dirty = false,
     picking = false;
   const changed = (value: boolean) => (dirty = value);
@@ -65,6 +76,7 @@ export function initOfflineBackup() {
     dialog.querySelector("#pm-modal")?.remove();
     secret?.fill(0);
     secret = undefined;
+    sealDraft = undefined;
     dirty = false;
     picking = false;
     options.hidden = false;
@@ -83,10 +95,16 @@ export function initOfflineBackup() {
   document.getElementById("open-offline")!.onclick = () => {
     clear();
     dialog.showModal();
+    if (draftError) {
+      status.textContent =
+        "The last automatic draft could not be encrypted. Reopen the last saved copy.";
+      draftError = false;
+    }
     void refreshDevices();
   };
   async function refreshDevices() {
     try {
+      await savingDraft;
       const copies = await deviceCopies();
       if (!dialog.open || options.hidden) return;
       devices.replaceChildren();
@@ -104,6 +122,8 @@ export function initOfflineBackup() {
                   })
                 )[0]
               : copy;
+            if (typeof current?.data !== "string")
+              throw new Error("Unreadable device vault.");
             if (open.isConnected && !options.hidden)
               await selectFile(new File([current.data], current.name), current);
           } catch (e) {
@@ -130,6 +150,7 @@ export function initOfflineBackup() {
   create.onsubmit = async (event) => {
     event.preventDefault();
     try {
+      const index = ++selection;
       if (newPass.value !== repeat.value)
         throw new Error("Passwords do not match.");
       const encrypted = encryptBackup(
@@ -140,19 +161,29 @@ export function initOfflineBackup() {
       const input = await readImportFile(
         new File([encrypted], "vault.passman"),
       );
-      if (!dialog.open || input.kind !== "backup" || !newPass.value) return;
+      if (
+        index !== selection ||
+        !dialog.open ||
+        input.kind !== "backup" ||
+        !newPass.value
+      )
+        return;
       source = input;
       device = undefined;
       archive.value = "";
       password.value = newPass.value;
       create.reset();
-      unlock();
-      changed(true);
+      if (unlock()) changed(true);
     } catch (e) {
       status.textContent = String(e);
     }
   };
   const mayClose = () => !dirty || confirm("Discard unsaved local changes?");
+  dialog.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape" || !dirty || e.defaultPrevented) return;
+    e.preventDefault();
+    if (!e.repeat && mayClose()) dialog.close();
+  });
   dialog.oncancel = (e) => {
     if (!mayClose()) e.preventDefault();
   };
@@ -178,6 +209,26 @@ export function initOfflineBackup() {
   dialog.onclose = clear;
   function lock() {
     if (dialog.open) {
+      const active = document.activeElement;
+      if (active instanceof HTMLElement && view.contains(active)) active.blur();
+      if (dirty && sealDraft) {
+        try {
+          const encrypted = sealDraft();
+          const name =
+            "Unsaved " +
+            new Date().toISOString() +
+            " " +
+            crypto.randomUUID().slice(0, 8);
+          savingDraft = deviceCopies(name, undefined, encrypted).then(
+            () => {},
+            () => {
+              offerDownload(encrypted);
+            },
+          );
+        } catch {
+          draftError = true;
+        }
+      }
       clear();
       dialog.close();
     }
@@ -246,18 +297,15 @@ export function initOfflineBackup() {
       const mode = source.mode;
       let salt: Uint8Array;
       const snapshot = source.unlock(password.value, user.value, (key, s) => {
+        secret?.fill(0);
         secret = key;
         salt = s;
       });
       const displayEditor = () => {
         if (snapshot.origin === "online-backup") snapshot.origin = "detached";
         const key = secret!;
-        const editor = localEditor(
-          snapshot,
-          () => sealSnapshot(snapshot, mode, salt, key),
-          device,
-          changed,
-        );
+        sealDraft = () => sealSnapshot(snapshot, mode, salt, key);
+        const editor = localEditor(snapshot, sealDraft, device, changed);
         view.replaceChildren(editor);
         status.textContent =
           (snapshot.origin === "detached"
@@ -395,7 +443,11 @@ export function initOfflineBackup() {
         view.prepend(edit);
       }
       resetTimer();
+      return true;
     } catch (e) {
+      secret?.fill(0);
+      secret = undefined;
+      sealDraft = undefined;
       status.textContent = String(e);
       password.select();
     }

@@ -37,13 +37,15 @@ test("offline device vault, file roundtrip and owner signature interoperate with
       .click();
     await box.getByText("Add Row").click();
     await box.getByText(/Release signing ·/).click();
+    await expect(box.getByText("Generate release signing key")).toBeDisabled();
+    await box.getByLabel(/I trust this web client/).check();
     await box.getByText("Generate release signing key").click();
     const save = async (text: string, path: string) => {
       const event = page.waitForEvent("download");
       await box.getByText(text, { exact: true }).click();
       await (await event).saveAs(path);
     };
-    await save("Export owner.pub", pub);
+    await expect(box.getByText("Export owner.pub")).toHaveCount(0);
     await box.getByPlaceholder("Device vault name").fill("Test");
     await box.getByText("Save on device").click();
     await expect(box).toContainText("Encrypted copy saved");
@@ -57,6 +59,8 @@ test("offline device vault, file roundtrip and owner signature interoperate with
     await box.getByText("Unlock offline").click();
     await expect(box.locator(".pm-card-name")).toHaveText("My secrets");
     await box.getByText(/Release signing ·/).click();
+    await box.getByLabel(/I trust this web client/).check();
+    await save("Export owner.pub", pub);
     await box.getByLabel("MANIFEST.json").setInputFiles(manifest);
     await box.getByText("Inspect manifest").click();
     page.once("dialog", (d) => d.accept());
@@ -70,13 +74,11 @@ test("offline device vault, file roundtrip and owner signature interoperate with
     await expect(box.locator("tbody tr")).toHaveCount(1);
     const wrong = await readFile(join(bundle, "MANIFEST.sig"));
     wrong[0] ^= 1;
-    await box
-      .getByLabel("MANIFEST.sig")
-      .setInputFiles({
-        name: "bad.sig",
-        mimeType: "application/octet-stream",
-        buffer: wrong,
-      });
+    await box.getByLabel("MANIFEST.sig").setInputFiles({
+      name: "bad.sig",
+      mimeType: "application/octet-stream",
+      buffer: wrong,
+    });
     await box.getByText("Verify manifest signature").click();
     await expect(box).toContainText("bad Ed25519 signature");
     await box.getByText("Close backup").click();
@@ -124,4 +126,65 @@ test("a stale device copy cannot overwrite a newer encrypted save", async ({
       current === page ? "Encrypted copy saved" : "Device copy changed",
     );
   }
+});
+
+test("repeated Escape keeps edits and auto-lock preserves an encrypted draft", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await page.waitForLoadState("networkidle");
+  await page.click("#open-offline");
+  const box = page.locator("#offline-backup");
+  await box.getByPlaceholder("New offline password").fill("temp-test");
+  await box.getByPlaceholder("Confirm offline password").fill("temp-test");
+  await box.getByText("Create offline vault").click();
+  await box.getByText("Add Table").click();
+  for (let i = 0; i < 2; i++) {
+    page.once("dialog", (d) => d.dismiss());
+    await page.keyboard.press("Escape");
+    await expect(box).toBeVisible();
+  }
+  await box.locator(".pm-card-name").fill("Uncommitted");
+  await page.evaluate(() =>
+    window.dispatchEvent(new PageTransitionEvent("pagehide")),
+  );
+  await expect(box).toBeHidden();
+  await page.click("#open-offline");
+  await box.getByText(/Open device vault · Unsaved/).click();
+  await box.locator("[name=offline-pass]").fill("temp-test");
+  await box.getByText("Unlock offline").click();
+  await expect(box.locator(".pm-card-name")).toHaveText("Uncommitted");
+});
+
+test("a blocked device store leaves an encrypted draft download", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(window, "indexedDB", {
+      get() {
+        throw new Error("Unavailable");
+      },
+    });
+  });
+  await page.goto("/");
+  await page.waitForLoadState("networkidle");
+  await page.click("#open-offline");
+  const box = page.locator("#offline-backup");
+  await box.getByPlaceholder("New offline password").fill("temp-test");
+  await box.getByPlaceholder("Confirm offline password").fill("temp-test");
+  await box.getByText("Create offline vault").click();
+  await box.getByText("Add Table").click();
+  await box.locator(".pm-card-name").fill("Draft table");
+  await page.evaluate(() =>
+    window.dispatchEvent(new PageTransitionEvent("pagehide")),
+  );
+  await page.click("#open-offline");
+  const download = page.waitForEvent("download");
+  await box.getByText("Download unsaved encrypted draft").click();
+  const path = await (await download).path();
+  expect(await readFile(path, "utf8")).not.toContain("Draft table");
+  await box.locator("input[type=file]").setInputFiles(path);
+  await box.locator("[name=offline-pass]").fill("temp-test");
+  await box.getByText("Unlock offline").click();
+  await expect(box.locator(".pm-card-name")).toHaveText("Draft table");
 });

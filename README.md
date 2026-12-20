@@ -100,8 +100,12 @@ a cached page or an independently verified local bundle.
   a newer saved version. Temporary origins, private sessions and clearing
   application data can lose access to device storage. Keep a file backup.
 - Saves are manual. Save before hiding the page or leaving the app. The
-  editor locks after five minutes of inactivity. Unsaved edits are lost
-  on automatic lock. Standalone vaults have no password recovery.
+  editor locks after five minutes of inactivity or when hidden. On automatic
+  lock it tries to save committed edits as a separate encrypted **Unsaved**
+  device copy. Remove drafts when no longer needed. If device storage fails,
+  the tab offers recovery while it remains open. Closing the browser, storage
+  limits or an interrupted write can still lose edits. Standalone vaults have
+  no password recovery.
 - Online exports carry their origin inside the encrypted snapshot. Old
   unmarked exports are treated as online backups. They open read-only.
   **Edit local copy** asks for confirmation before allowing changes. Saved

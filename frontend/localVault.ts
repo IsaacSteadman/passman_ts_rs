@@ -17,7 +17,7 @@ import { releasePanel } from "./releasePanel";
 
 // Only encrypted snapshots are persisted. Compare and write in one transaction
 // so a stale editor in another tab cannot overwrite a newer device copy.
-export type DeviceCopy = { name: string; version: string; data: string };
+export type DeviceCopy = { name: string; version: string; data?: string };
 export function deviceCopies(
   name?: string,
   previous?: string,
@@ -79,7 +79,7 @@ export function localEditor(
   const info = el(
     "p",
     "",
-    "Local edits never sync. Save before closing or switching apps. Device storage may be cleared. Keep an encrypted file copy.",
+    "Local edits never sync. Save before closing. Auto-lock attempts to keep a separate encrypted draft on this device. Device storage may be cleared. Keep an encrypted file copy.",
   );
   const note = el("p");
   note.setAttribute("role", "status");

@@ -19,7 +19,17 @@ internal object OfflineVaults {
             val result = JSONArray()
             for (path in checkNotNull(dir.listFiles())) {
                 if (path.extension == "vault") {
-                    val copy = read(AtomicFile(path))
+                    val copy = try {
+                        read(AtomicFile(path)).also {
+                            it.getString("name")
+                            it.getString("version")
+                            it.getString("data")
+                        }
+                    } catch (_: java.io.IOException) {
+                        continue
+                    } catch (_: org.json.JSONException) {
+                        continue
+                    }
                     copy.remove("data")
                     result.put(copy)
                 }

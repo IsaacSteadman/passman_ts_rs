@@ -8,6 +8,7 @@ export async function saveLocal(
   data: string | Uint8Array<ArrayBuffer>,
 ) {
   if (nativeBridge()) {
+    if (savingNative) throw new Error("Finish the current file save first.");
     savingNative = true;
     try {
       await callNative("saveFile", {

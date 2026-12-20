@@ -56,11 +56,37 @@ await writeFile(
 );
 
 // Build a separate entry to avoid inline scripts and import maps under MV3.
-execFileSync("npx", ["parcel","build","extension/vault.ts","--dist-dir",build,"--public-url","./","--no-source-maps"],{cwd:root,stdio:"inherit"});
-const page = await readFile(join(root,"frontend/index.html"),"utf8");
-const dialog = page.match(/<dialog id="offline-backup">[\s\S]*?<\/dialog>/)?.[0];
+execFileSync(
+  "npx",
+  [
+    "parcel",
+    "build",
+    "extension/vault.ts",
+    "--dist-dir",
+    build,
+    "--public-url",
+    "./",
+    "--no-source-maps",
+  ],
+  { cwd: root, stdio: "inherit" },
+);
+const vaultFiles = await readdir(build);
+if (
+  !vaultFiles.includes("vault.js") ||
+  vaultFiles.some(
+    (f) => f.endsWith(".js") && !files.includes(f) && f !== "vault.js",
+  )
+)
+  throw new Error("Unexpected offline editor bundles");
+const page = await readFile(join(root, "frontend/index.html"), "utf8");
+const dialog = page.match(
+  /<dialog id="offline-backup">[\s\S]*?<\/dialog>/,
+)?.[0];
 if (!dialog) throw new Error("Missing offline vault dialog");
-await writeFile(join(build,"vault.html"), `<!doctype html><html><head><meta charset="utf-8"><title>Passman · Offline vaults</title><link rel="stylesheet" href="vault.css"><script defer src="vault.js"></script></head><body><button id="open-offline">Open offline vault</button>${dialog}</body></html>`);
+await writeFile(
+  join(build, "vault.html"),
+  `<!doctype html><html><head><meta charset="utf-8"><title>Passman · Offline vaults</title><link rel="stylesheet" href="vault.css"><script defer src="vault.js"></script></head><body><button id="open-offline">Open offline vault</button>${dialog}</body></html>`,
+);
 
 const icons = Object.fromEntries(
   [16, 32, 48, 128].map((size) => [size, `icons/icon-${size}.png`]),
