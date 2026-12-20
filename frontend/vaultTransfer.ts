@@ -60,6 +60,9 @@ export function exportTables(tables: PassTableData[]): string {
 }
 
 export interface Snapshot {
+  origin?: "online-backup" | "detached" | "standalone";
+  releaseSeed?: string;
+  edited?: string;
   created?: string;
   vault: VaultRoot;
   account?: { username: string; serverNs: string | null };
@@ -159,18 +162,41 @@ export function encryptBackup(
   mode: BackupMode,
   username?: string,
 ): string {
+  const salt = crypto.getRandomValues(new Uint8Array(SALT_LEN));
+  const key = backupKey(mode, password, salt, username);
+  try {
+    return sealSnapshot(
+      {
+        ...snapshot,
+        origin: snapshot.origin ?? "online-backup",
+        created: new Date().toISOString(),
+      },
+      mode,
+      salt,
+      key,
+    );
+  } finally {
+    key.fill(0);
+  }
+}
+
+export function sealSnapshot(
+  snapshot: Snapshot,
+  mode: BackupMode,
+  salt: Uint8Array,
+  key: Uint8Array,
+): string {
   checkSnapshot(snapshot.vault);
   snapshot.shared?.forEach((s) => checkSnapshot(s.vault));
-  const salt = crypto.getRandomValues(new Uint8Array(SALT_LEN));
   const data = encryptBlob(
-    backupKey(mode, password, salt, username),
+    key,
     new TextEncoder().encode(
       JSON.stringify({
         format: "passman-snapshot",
         version: 1,
         mode,
         ...snapshot,
-        created: new Date().toISOString(),
+        edited: new Date().toISOString(),
       }),
     ),
   );
@@ -198,7 +224,11 @@ export type ImportSource =
   | {
       kind: "backup";
       mode: BackupMode;
-      unlock(password: string, username?: string): Snapshot;
+      unlock(
+        password: string,
+        username?: string,
+        retain?: (key: Uint8Array, salt: Uint8Array) => void,
+      ): Snapshot;
     };
 
 export async function readImportFile(file: File): Promise<ImportSource> {
@@ -239,37 +269,49 @@ function fromJson(parsed: unknown): ImportSource {
     return {
       kind: "backup",
       mode,
-      unlock(password, username) {
+      unlock(password, username, retain) {
         const key = backupKey(mode, password, salt, username);
-        let plaintext: Uint8Array;
         try {
-          plaintext = decryptBlob(key, data);
-        } catch {
-          throw new ImportError(
-            mode === "account"
-              ? "Wrong username or master password, or a damaged backup."
-              : "Wrong backup password, or a damaged backup.",
-          );
-        }
-        const doc = JSON.parse(new TextDecoder().decode(plaintext));
-        if (
-          doc?.format !== "passman-snapshot" ||
-          doc.version !== 1 ||
-          doc.mode !== parsed.mode
-        )
-          throw new ImportError("Unsupported backup format or version.");
-        const snapshot = doc as Snapshot;
-        checkSnapshot(snapshot.vault);
-        if (snapshot.shared !== undefined) {
-          if (!Array.isArray(snapshot.shared))
-            throw new ImportError("Invalid shared vault list.");
-          for (const item of snapshot.shared) {
-            if (typeof item.name !== "string")
-              throw new ImportError("Invalid shared vault name.");
-            checkSnapshot(item.vault);
+          let plaintext: Uint8Array;
+          try {
+            plaintext = decryptBlob(key, data);
+          } catch {
+            throw new ImportError(
+              mode === "account"
+                ? "Wrong username or master password, or a damaged backup."
+                : "Wrong backup password, or a damaged backup.",
+            );
           }
+          const doc = JSON.parse(new TextDecoder().decode(plaintext));
+          if (
+            doc?.format !== "passman-snapshot" ||
+            doc.version !== 1 ||
+            doc.mode !== parsed.mode
+          )
+            throw new ImportError("Unsupported backup format or version.");
+          const snapshot = doc as Snapshot;
+          checkSnapshot(snapshot.vault);
+          if (snapshot.shared !== undefined) {
+            if (!Array.isArray(snapshot.shared))
+              throw new ImportError("Invalid shared vault list.");
+            for (const item of snapshot.shared) {
+              if (typeof item.name !== "string")
+                throw new ImportError("Invalid shared vault name.");
+              checkSnapshot(item.vault);
+            }
+          }
+          if (
+            snapshot.origin !== "standalone" &&
+            snapshot.origin !== "detached"
+          )
+            snapshot.origin = "online-backup";
+          if (snapshot.releaseSeed !== undefined)
+            identityBundle(snapshot.releaseSeed);
+          retain?.(key.slice(), salt.slice());
+          return snapshot;
+        } finally {
+          key.fill(0);
         }
-        return snapshot;
       },
     };
   }

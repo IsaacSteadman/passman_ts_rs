@@ -786,3 +786,6 @@ async function start(): Promise<void> {
 }
 
 void start();
+
+// The vault editor outlives the popup and never needs host permissions.
+document.querySelector<HTMLAnchorElement>("#local-vault")!.href = new URL("vault.html", location.href).href;

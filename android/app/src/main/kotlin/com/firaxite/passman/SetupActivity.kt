@@ -82,7 +82,7 @@ class SetupActivity : Activity() {
         }
         column.addView(useButton)
         if (settings.origin == null) column.addView(Button(this).apply {
-            text = "Open offline backup"
+            text = "Open offline backup or vault"
             setOnClickListener {
                 startActivity(Intent(this@SetupActivity, MainActivity::class.java).putExtra("offline", true))
             }

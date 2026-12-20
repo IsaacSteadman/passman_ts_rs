@@ -69,6 +69,7 @@ class Bridge(private val host: PageHost) : WebViewCompat.WebMessageListener {
     private fun handle(method: String, params: JSONObject, reply: Reply) {
         val settings = ServerSettings(host)
         when (method) {
+            "offlineVaults" -> inBackground(reply) { OfflineVaults.access(host, params) }
             "bootInterfaces" -> inBackground(reply) { direct.interfaces() }
             "bootBegin" -> inBackground(reply) { direct.begin(params) }
             "bootAnswer" -> inBackground(reply) { direct.answer(params); null }

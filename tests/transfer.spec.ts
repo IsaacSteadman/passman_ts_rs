@@ -275,13 +275,11 @@ test.describe("Import & Export", () => {
       await context.setOffline(true);
       await page.click("#open-offline");
       const dialog = page.locator("#offline-backup");
-      await dialog
-        .locator("input[type=file]")
-        .setInputFiles({
-          name: "test.passman",
-          mimeType: "application/octet-stream",
-          buffer: bytes,
-        });
+      await dialog.locator("input[type=file]").setInputFiles({
+        name: "test.passman",
+        mimeType: "application/octet-stream",
+        buffer: bytes,
+      });
       await dialog.locator("[name=offline-pass]").fill(pass);
       const name = dialog.locator("[name=offline-user]");
       if (mode === "account") {
@@ -294,6 +292,28 @@ test.describe("Import & Export", () => {
       await expect(dialog.locator(".pm-card-name")).toHaveText(
         "Imported from chrome.csv",
       );
+      await expect(dialog).toContainText("Online vault backup");
+      const edit = dialog.getByText("Edit local copy");
+      page.once("dialog", (d) => d.dismiss());
+      await edit.click();
+      await expect(dialog.locator(".pm-card-name")).toHaveAttribute(
+        "contenteditable",
+        "false",
+      );
+      page.once("dialog", (d) => d.accept());
+      await edit.click();
+      await dialog.locator(".pm-card-name").fill("Local change");
+      const local = page.waitForEvent("download");
+      await dialog.getByText("Save encrypted file").click();
+      const localFile = await (await local).path();
+      await dialog.getByText("Close backup").click();
+      await page.click("#open-offline");
+      await dialog.locator("input[type=file]").setInputFiles(localFile);
+      if (mode === "account") await name.fill(user);
+      await dialog.locator("[name=offline-pass]").fill(pass);
+      await dialog.getByText("Unlock offline").click();
+      await expect(dialog).toContainText("Locally modified copy");
+      await expect(dialog.locator(".pm-card-name")).toHaveText("Local change");
       await dialog.getByText("Close backup").click();
       await expect(dialog.locator(".pm-card-name")).toHaveCount(0);
     });

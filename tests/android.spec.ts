@@ -193,6 +193,32 @@ test.describe.serial("Android app", () => {
     await device?.close();
   });
 
+  test("creates and reopens a device vault before configuring a server", async () => {
+    const launch = async () => {
+      await device.shell(`am start -W -n ${APP}/.MainActivity --ez offline true`);
+      const page = await appPage("index.html");
+      return page.locator("#offline-backup");
+    };
+    try {
+      const box = await launch();
+      await box.getByPlaceholder("New offline password").fill(PASSWORD);
+      await box.getByPlaceholder("Confirm offline password").fill(PASSWORD);
+      await box.getByText("Create offline vault").click();
+      await box.getByText("Add Table").click();
+      await box.getByPlaceholder("Device vault name").fill("Test vault");
+      await box.getByText("Save on device").click();
+      await expect(box).toContainText("Encrypted copy saved");
+      await device.shell(`am force-stop ${APP}`);
+      const reopened = await launch();
+      await reopened.getByText("Open device vault · Test vault").click();
+      await reopened.locator("[name=offline-pass]").fill(PASSWORD);
+      await reopened.getByText("Unlock offline").click();
+      await expect(reopened.locator(".pm-card-name")).toHaveText("New Table");
+    } finally {
+      await device.shell(`am force-stop ${APP}`);
+    }
+  });
+
   test("sets up the server and unlocks with the Keystore", async () => {
     await device.shell(`am start -W -n ${APP}/.MainActivity`);
     await device.fill(res("server"), SERVER_FROM_EMULATOR);

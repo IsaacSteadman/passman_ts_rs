@@ -105,3 +105,33 @@ licenses and distribution artifacts. The script only checks selected
 patterns in reachable local objects. It cannot certify that every credential
 has been found or examine hosted metadata, private forks or CI logs.
 Publish the source and signed artifacts separately from all live data.
+
+## Client signing
+
+A standalone offline vault can hold one owner seed. Choose **Release
+signing** to generate it or import an existing 32-byte owner.seed. Save
+the encrypted vault, reopen it and compare the fingerprint before trusting
+the exported owner.pub. Protect any plaintext seed export and restrict it
+to mode 0600 before using the command line. The normal web client supports
+signing. Server-delivered scripts can read the unlocked vault, so use an
+independently trusted client for production keys.
+
+On the trusted build machine prepare the manifest after finalizing the bundle.
+
+```sh
+passman-release prepare /media/bundle /media/bundle/MANIFEST.json
+```
+
+Transfer MANIFEST.json to the client. Inspect the paths and compare the
+entire SHA-512 digest with the trusted build output over an independent
+channel. Approve the manifest and save MANIFEST.sig next to MANIFEST.json.
+The client verifies the signature on the manifest. It does not inspect
+the actual binaries. Before executing any file, independently verify all
+files with the previously pinned key.
+
+```sh
+passman-release verify /offline/owner.pub /media/bundle
+```
+
+Use either this workflow or the CLI sign command on a fresh unsigned
+bundle. Both refuse to overwrite an existing manifest.

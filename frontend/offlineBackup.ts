@@ -1,11 +1,18 @@
+import { savingNative } from "./localFile";
 import { directBoot } from "./directBoot";
 import { archive_open } from "passman_crypto";
-import { download } from "./dialog";
+import { localEditor, deviceCopies, type DeviceCopy } from "./localVault";
+import { button, el, closeDialogs, download } from "./dialog";
 import { callNative, nativeBridge } from "./nativeApp";
 import { fromBase64Url, toBase64Url } from "./passman_crypto_glue";
 import type { Infrastructure } from "./sharingCrypto";
 import { renderPassTable } from "./PassTable";
-import { readImportFile, type ImportSource } from "./vaultTransfer";
+import {
+  encryptBackup,
+  sealSnapshot,
+  readImportFile,
+  type ImportSource,
+} from "./vaultTransfer";
 
 export function initOfflineBackup() {
   const dialog = document.querySelector<HTMLDialogElement>("#offline-backup")!;
@@ -23,7 +30,47 @@ export function initOfflineBackup() {
   archive.type = "file";
   archive.accept = ".pmbackup";
   archiveLabel.append("Optional encrypted deployment archive", archive);
+  const options = el("div", "pm-local-options"),
+    create = el("form"),
+    newPass = el("input"),
+    repeat = el("input"),
+    devices = el("div");
+  const start = button("Create offline vault", "primary");
+  start.type = "submit";
+  for (const input of [newPass, repeat]) {
+    input.type = "password";
+    input.required = true;
+    input.autocomplete = "new-password";
+  }
+  newPass.placeholder = "New offline password";
+  repeat.placeholder = "Confirm offline password";
+  create.append(newPass, repeat, start);
+  options.append(
+    el(
+      "p",
+      "",
+      "For signing keys, open only in a trusted client. A compromised web server could read your unlocked vault.",
+    ),
+    devices,
+    create,
+  );
+  form.before(options);
+  let device: DeviceCopy | undefined, secret: Uint8Array | undefined;
+  let dirty = false,
+    picking = false;
+  const changed = (value: boolean) => (dirty = value);
   function clear() {
+    selection++;
+    closeDialogs();
+    dialog.querySelector("#pm-modal")?.remove();
+    secret?.fill(0);
+    secret = undefined;
+    dirty = false;
+    picking = false;
+    options.hidden = false;
+    create.reset();
+    device = undefined;
+    devices.replaceChildren();
     window.clearTimeout(timer);
     source = undefined;
     form.reset();
@@ -36,8 +83,98 @@ export function initOfflineBackup() {
   document.getElementById("open-offline")!.onclick = () => {
     clear();
     dialog.showModal();
+    void refreshDevices();
   };
-  dialog.querySelector("button")!.onclick = () => dialog.close();
+  async function refreshDevices() {
+    try {
+      const copies = await deviceCopies();
+      if (!dialog.open || options.hidden) return;
+      devices.replaceChildren();
+      for (const copy of copies) {
+        const open = button("Open device vault · " + copy.name),
+          remove = button("Remove", "danger");
+        open.onclick = async () => {
+          try {
+            const current = nativeBridge()
+              ? (
+                  await callNative<DeviceCopy[]>("offlineVaults", {
+                    name: copy.name,
+                    previous: copy.version,
+                    open: true,
+                  })
+                )[0]
+              : copy;
+            if (open.isConnected && !options.hidden)
+              await selectFile(new File([current.data], current.name), current);
+          } catch (e) {
+            status.textContent = String(e);
+          }
+        };
+        remove.onclick = async () => {
+          if (!confirm("Delete this device copy permanently?")) return;
+          try {
+            await deviceCopies(copy.name, copy.version);
+            clear();
+            await refreshDevices();
+          } catch (e) {
+            status.textContent = String(e);
+          }
+        };
+        devices.append(open, remove);
+      }
+    } catch {
+      devices.textContent =
+        "Device storage unavailable. You can still use files.";
+    }
+  }
+  create.onsubmit = async (event) => {
+    event.preventDefault();
+    try {
+      if (newPass.value !== repeat.value)
+        throw new Error("Passwords do not match.");
+      const encrypted = encryptBackup(
+        { origin: "standalone", vault: { tables: [], history: [] } },
+        newPass.value,
+        "password",
+      );
+      const input = await readImportFile(
+        new File([encrypted], "vault.passman"),
+      );
+      if (!dialog.open || input.kind !== "backup" || !newPass.value) return;
+      source = input;
+      device = undefined;
+      archive.value = "";
+      password.value = newPass.value;
+      create.reset();
+      unlock();
+      changed(true);
+    } catch (e) {
+      status.textContent = String(e);
+    }
+  };
+  const mayClose = () => !dirty || confirm("Discard unsaved local changes?");
+  dialog.oncancel = (e) => {
+    if (!mayClose()) e.preventDefault();
+  };
+  dialog.querySelector("button")!.onclick = () => {
+    if (mayClose()) dialog.close();
+  };
+  window.addEventListener("beforeunload", (e) => {
+    if (dirty) {
+      e.preventDefault();
+      e.returnValue = "";
+    }
+  });
+  dialog.addEventListener(
+    "click",
+    (e) => {
+      if (e.target instanceof HTMLInputElement && e.target.type === "file")
+        picking = true;
+    },
+    true,
+  );
+  for (const event of ["change", "cancel"])
+    dialog.addEventListener(event, () => (picking = false), true);
   dialog.onclose = clear;
   function lock() {
     if (dialog.open) {
@@ -48,20 +185,36 @@ export function initOfflineBackup() {
   window.addEventListener("pagehide", lock);
   document.addEventListener("visibilitychange", () => {
     // Android also hides the page while selecting a file.
-    if (document.hidden && (form.hidden || password.value)) lock();
+    if (!document.hidden) {
+      picking = false;
+      return;
+    }
+    if (
+      !picking &&
+      !savingNative &&
+      (form.hidden || password.value || newPass.value || repeat.value)
+    )
+      lock();
   });
-  file.onchange = async () => {
+  let selection = 0;
+  file.onchange = () => void selectFile(file.files?.[0]);
+  async function selectFile(chosen?: File, copy?: DeviceCopy) {
+    const index = ++selection;
+    device = copy;
+    if (copy) file.value = "";
+    archive.value = "";
     fields.hidden = true;
     source = undefined;
     password.value = user.value = status.textContent = "";
-    const chosen = file.files?.[0];
+
     if (!chosen) return;
     try {
       const input = await readImportFile(chosen);
-      if (!dialog.open || file.files?.[0] !== chosen) return;
+      if (!dialog.open || index !== selection) return;
       if (input.kind !== "backup")
         throw new Error("Choose an encrypted .passman file.");
       source = input;
+      status.textContent = copy ? "Device vault · " + copy.name : "";
       fields.prepend(archiveLabel);
       fields.hidden = false;
       const account = input.mode === "account";
@@ -74,12 +227,44 @@ export function initOfflineBackup() {
     } catch (e) {
       status.textContent = String(e);
     }
-  };
+  }
+  function resetTimer() {
+    window.clearTimeout(timer);
+    timer = window.setTimeout(lock, 300000);
+  }
+  for (const event of ["input", "pointerdown", "keydown"])
+    dialog.addEventListener(event, () => {
+      if (form.hidden && view.querySelector(".pm-local-editor")) resetTimer();
+    });
   form.onsubmit = (event) => {
     event.preventDefault();
+    unlock();
+  };
+  function unlock() {
     if (!source) return;
     try {
-      const snapshot = source.unlock(password.value, user.value);
+      const mode = source.mode;
+      let salt: Uint8Array;
+      const snapshot = source.unlock(password.value, user.value, (key, s) => {
+        secret = key;
+        salt = s;
+      });
+      const displayEditor = () => {
+        if (snapshot.origin === "online-backup") snapshot.origin = "detached";
+        const key = secret!;
+        const editor = localEditor(
+          snapshot,
+          () => sealSnapshot(snapshot, mode, salt, key),
+          device,
+          changed,
+        );
+        view.replaceChildren(editor);
+        status.textContent =
+          (snapshot.origin === "detached"
+            ? "Local copy of an online backup. Changes will not synchronize. "
+            : "Standalone offline vault. ") +
+          "Locks when hidden or after five minutes of inactivity.";
+      };
       const display = document.createDocumentFragment();
       const selected = archive.files?.[0];
       if (selected) {
@@ -182,17 +367,39 @@ export function initOfflineBackup() {
         }
       }
       source = undefined;
+      options.hidden = true;
+      create.reset();
+      devices.replaceChildren();
       form.reset();
       form.hidden = true;
       view.replaceChildren(display);
       status.textContent =
         "Read-only backup. Closes after five minutes or when you leave the app. Direct boot approval is available in the Android app.";
-      timer = window.setTimeout(lock, 300000);
+      if (snapshot.origin === "standalone") displayEditor();
+      else {
+        status.textContent =
+          (snapshot.origin === "detached"
+            ? "Locally modified copy of an online vault. "
+            : "Online vault backup. ") + status.textContent;
+        const edit = button("Edit local copy");
+        edit.onclick = () => {
+          if (
+            !confirm(
+              "This backup came from an online vault. Local changes will not synchronize with the online vault or other copies. Continue editing a separate local copy?",
+            )
+          )
+            return;
+          displayEditor();
+          resetTimer();
+        };
+        view.prepend(edit);
+      }
+      resetTimer();
     } catch (e) {
       status.textContent = String(e);
       password.select();
     }
-  };
+  }
 }
 
 function cloudReader(infra: Infrastructure) {

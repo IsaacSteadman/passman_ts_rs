@@ -75,6 +75,42 @@ server). The vault is encrypted with XChaCha20-Poly1305 and carries a revision
 number, so a device that has seen a version refuses an older one from the
 server.
 
+## Working without a connection
+
+For an online account, use **Remember** before going offline. Unlock the
+remembered account to edit its cached personal and shared tables. Pending
+changes remain encrypted on the device and sync when the server returns.
+Resolve conflicting edits before discarding the device copy. An unremembered
+session cannot safely retain pending changes across a reload.
+
+For independent files, choose **Open offline backup or vault** on the login
+page, **Open offline backup** during Android setup, or **Offline vaults and
+signing** in the extension. The editor runs in the existing client. An
+installed extension or Android app includes the code. The web app needs
+a cached page or an independently verified local bundle.
+
+- **Create offline vault** uses its own password. Add tables, edit entries,
+  inspect history or transfer tables. The transfer panel imports personal
+  tables from encrypted files or supported plaintext exports. Plaintext
+  export includes sensitive table cells. Release seeds stay outside tables.
+- **Save encrypted file** writes a new .passman copy. Confirm the download
+  succeeded before closing. **Save on device** stores an encrypted copy in
+  IndexedDB or Android app-private storage under a visible name. Saving to an existing name requires
+  opening that device copy first. Separate tabs cannot silently overwrite
+  a newer saved version. Temporary origins, private sessions and clearing
+  application data can lose access to device storage. Keep a file backup.
+- Saves are manual. Save before hiding the page or leaving the app. The
+  editor locks after five minutes of inactivity. Unsaved edits are lost
+  on automatic lock. Standalone vaults have no password recovery.
+- Online exports carry their origin inside the encrypted snapshot. Old
+  unmarked exports are treated as online backups. They open read-only.
+  **Edit local copy** asks for confirmation before allowing changes. Saved
+  copies keep the original backup date, unlock credentials and a permanent
+  local-copy label. They never sync, even if the same account is remembered.
+  Editing a shared table in a copy cannot change online membership or policy.
+
+For owner keys see [client release signing](docs/release-trust.md#client-signing).
+
 ## Personal backups and transfers
 
 In **Import & Export**, choose a separate backup password (the default)
@@ -85,7 +121,7 @@ After a password change, old copies still require the credentials from
 when they were created. Anyone with a copy can attempt offline guesses.
 Use a separate password for transfers to avoid disclosing your master password.
 
-Choose **Open offline backup** on the login screen or during Android setup.
+Choose **Open offline backup or vault** on the login screen or during Android setup.
 The viewer shows tables and enrollment names without contacting the server
 or importing the file. It closes after five minutes or when hidden. The Android app
 also supports direct approval over a local connection. For offline use the

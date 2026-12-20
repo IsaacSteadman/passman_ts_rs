@@ -346,3 +346,9 @@ test("fills MFA codes, and logins from shared vaults", async ({
   await shared.locator("button:has-text('Fill')").click();
   await expect(wifi.locator("input[name=user]")).toHaveValue("router-admin");
 });
+
+test("extension opens its bundled offline vault editor without server access",async({context,worker})=>{
+ const page=await context.newPage();
+ await page.goto(new URL("vault.html",worker.url()).href);
+ await expect(page.getByText("Create offline vault")).toBeVisible();
+});

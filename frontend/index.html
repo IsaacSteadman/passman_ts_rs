@@ -197,14 +197,14 @@
               class="pm-auth-submit"
             />
           </form>
-          <button type="button" class="pm-btn pm-btn-ghost" id="open-offline">Open offline backup</button>
+          <button type="button" class="pm-btn pm-btn-ghost" id="open-offline">Open offline backup or vault</button>
         </div>
 
         <dialog id="offline-backup">
           <button type="button" class="pm-btn pm-btn-ghost">Close backup</button>
-          <h2>Offline backup</h2>
+          <h2>Offline vaults and backups</h2>
           <form method="dialog">
-            <label>Encrypted backup <input type="file" accept=".passman,application/octet-stream,application/json" /></label>
+            <label>Encrypted vault or backup <input type="file" accept=".passman,application/octet-stream,application/json" /></label>
             <div hidden class="pm-form-field">
               <label hidden>Original vault username <input name="offline-user" autocomplete="off" /></label>
               <label><span>Backup password</span> <input name="offline-pass" type="password" autocomplete="off" required /></label>

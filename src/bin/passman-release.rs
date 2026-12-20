@@ -11,7 +11,7 @@ use std::{
     path::Path,
 };
 
-const DOMAIN: &str = "owner release manifest v1";
+use passman_crypto::RELEASE_DOMAIN as DOMAIN;
 const MANIFEST: &str = "MANIFEST.json";
 const SIGNATURE: &str = "MANIFEST.sig";
 
@@ -137,7 +137,7 @@ fn main() -> Result<()> {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     ensure!(
         args.len() == 3,
-        "usage: passman-release keygen PRIVATE PUBLIC | sign PRIVATE DIR | verify PUBLIC DIR"
+        "usage: passman-release keygen PRIVATE PUBLIC | prepare DIR OUTPUT | sign PRIVATE DIR | verify PUBLIC DIR"
     );
     let a = Path::new(&args[1]);
     let b = Path::new(&args[2]);
@@ -151,6 +151,11 @@ fn main() -> Result<()> {
                 "Owner fingerprint {}",
                 sharing::b64_encode(&sharing::fingerprint(&public))
             );
+        }
+        Some("prepare") => {
+            let bytes = manifest(a)?;
+            describe(a, &bytes)?;
+            create(b, &bytes, 0o644)?;
         }
         Some("sign") => sign(a, b)?,
         Some("verify") => {

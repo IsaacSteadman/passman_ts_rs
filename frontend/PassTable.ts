@@ -1146,7 +1146,7 @@ export function renderPassTable(
     footer.append(cancelBtn, submitBtn);
     modal.append(title, nameField, typeField, errorEl, footer);
     backdrop.appendChild(modal);
-    document.body.appendChild(backdrop);
+    (dom.closest("dialog") ?? document.body).appendChild(backdrop);
     nameInput.focus();
   });
 

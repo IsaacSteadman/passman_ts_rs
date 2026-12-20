@@ -1657,3 +1657,17 @@ a {
   margin-block: 0.75rem;
   select { max-width: 100%; }
 }
+
+#offline-backup {
+  &:has(.pm-local-editor) { height: 90vh; }
+  width: min(94vw, 68rem);
+  padding: 1.25rem;
+  .pm-local-options, .pm-local-editor {
+    input, button { margin: .3rem; max-width: 100%; }
+    details { margin-block: 1rem; }
+    summary { cursor: pointer; font-weight: 600; }
+    pre { white-space: pre-wrap; max-height: 18rem; overflow: auto; }
+    label { display: block; }
+    [role=status] { font-weight: 600; min-height: 1.6em; margin-block: .6rem; }
+  }
+}

@@ -89,7 +89,7 @@ export function modal(title: string, onClose: () => void = () => {}): Dialog {
   });
   dialog.append(el("h3", "", title), body, error, footer);
   backdrop.append(dialog);
-  document.body.append(backdrop);
+  (document.querySelector("#offline-backup[open]") ?? document.body).append(backdrop);
   return { body, footer, error, close };
 }
 

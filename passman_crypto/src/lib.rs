@@ -246,6 +246,42 @@ fn js_err(e: anyhow::Error) -> JsError {
     JsError::new(&e.to_string())
 }
 
+pub const RELEASE_DOMAIN: &str = "owner release manifest v1";
+
+fn release_manifest(bytes: &[u8]) -> anyhow::Result<()> {
+    use anyhow::ensure;
+    let files: std::collections::BTreeMap<String, String> = serde_json::from_slice(bytes)?;
+    ensure!(
+        serde_json::to_vec(&files)? == bytes
+            && files.contains_key("RELEASE")
+            && files.contains_key("bin/passman_ts_rs")
+            && files.contains_key("dist/index.html"),
+        "Expected a canonical Passman release manifest"
+    );
+    for (path, hash) in files {
+        ensure!(
+            !path.split('/').any(|c| matches!(c, "" | "." | ".."))
+                && !path.chars().any(char::is_control)
+                && hash.len() == 128
+                && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+            "Invalid release entry"
+        );
+    }
+    Ok(())
+}
+
+#[wasm_bindgen]
+pub fn release_sign(seed: &[u8], manifest: &[u8]) -> Result<Vec<u8>, JsError> {
+    release_manifest(manifest).map_err(js_err)?;
+    sharing::sign(seed, RELEASE_DOMAIN, manifest).map_err(js_err)
+}
+
+#[wasm_bindgen]
+pub fn release_verify(public: &[u8], manifest: &[u8], signature: &[u8]) -> Result<(), JsError> {
+    release_manifest(manifest).map_err(js_err)?;
+    sharing::verify(public, RELEASE_DOMAIN, manifest, signature).map_err(js_err)
+}
+
 /// Generates the secret of a new sharing identity (32 bytes).
 #[wasm_bindgen]
 pub fn identity_generate() -> Vec<u8> {
