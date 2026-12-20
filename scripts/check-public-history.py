@@ -5,7 +5,7 @@ import subprocess
 import sys
 
 patterns = {
-    "PGP private key": rb"-----BEGIN PGP PRIVATE KEY BLOCK-----",
+    "PGP private key": rb"-----BEGIN PGP PRIVATE KEY BLOCK-----[ \t]*\r?\n",
     "private key": rb"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\\nr]*[A-Za-z0-9+/]{24}",
     "cloud credential": rb"(?:AKIA[A-Z0-9]{16}|gh[pousr]_[A-Za-z0-9]{34,}|github_pat_[a-zA-Z0-9_]{60,}|AIza[0-9A-Za-z_-]{35}|xox[baprs]-[a-zA-Z0-9-]{20,})",
     "embedded credential": rb"https?://[^/\s:@]+:[^/\s@]{6,}@",
