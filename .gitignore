@@ -11,3 +11,9 @@ policies.json
 dist-extension
 /deploy/deploy.json
 __pycache__
+*.seed
+*.passman
+*.pmbackup
+*.jks
+*.p12
+*.pfx

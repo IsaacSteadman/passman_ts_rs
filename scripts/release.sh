@@ -25,7 +25,7 @@ if [ -f "$HOME/.cargo/env" ]; then source "$HOME/.cargo/env"; fi
 ./scripts/patch-crates.sh
 
 echo "--- Building the server ---"
-cargo build --release --locked --bin passman_ts_rs
+cargo build --release --locked --bin passman_ts_rs --bin passman-release
 
 echo "--- Building the web app ---"
 npm ci --no-audit --no-fund
@@ -38,6 +38,7 @@ rm -rf "$out"
 mkdir -p "$out/bin" "$out/deploy"
 cp target/release/passman_ts_rs "$out/bin/"
 cp -r dist "$out/dist"
+cp scripts/recover.py "$out/"
 cp deploy/passman-deploy deploy/onedrive.py deploy/README.md deploy/deploy.example.json "$out/deploy/"
 cp -r deploy/templates "$out/deploy/templates"
 {
@@ -56,11 +57,18 @@ ln -s "passman-ts-rs-$commit" target/bundles/.latest.tmp
 mv -T target/bundles/.latest.tmp target/bundles/latest
 echo "$PWD/$out"
 # (last, so it's what's left on the screen)
+if [[ "$commit" == *-dirty ]]; then
+  echo "Dirty test build only. Commit and rebuild before signing." >&2
+  exit 0
+fi
 cat >&2 <<EOT
 
-Built $commit. To deploy it, as root:
+Built unsigned $commit. Add any signed APK and extension files first.
+Sign offline with the independently trusted verifier:
+  passman-release sign /offline/owner.seed $PWD/$out
+Follow docs/release-trust.md to verify the protected copy before deploying:
 
-  passman-deploy deploy staging $PWD/target/bundles/latest
+  passman-deploy deploy staging /root/verified-release
 
 then, once staging looks right:
 

@@ -270,15 +270,29 @@ function recoveryControls(vault: SharedVault, current: Infrastructure) {
         try {
           if (file.files?.[0] !== selected) return;
           const snapshot = source.unlock(password.value, user.value);
+          // A verified copy can predate activation. Compare the actual
+          // recovery material, independent of lifecycle metadata.
+          const material = ({
+            keyring,
+            service,
+            recovery,
+          }: Infrastructure) => ({
+            signer: keyring.signer,
+            secrets: keyring.pending
+              ? [keyring.pending, ...keyring.secrets]
+              : keyring.secrets,
+            recovery,
+            destination: [
+              service.cloud,
+              service.tenant,
+              service.drive,
+              service.folder,
+            ],
+          });
           const match = snapshot.shared?.some(({ vault: v }) => {
             const saved = (v as { infrastructure?: Infrastructure })
               .infrastructure;
-            return (
-              saved &&
-              valuesEqual(saved.keyring, ring) &&
-              valuesEqual(saved.recovery, current.recovery) &&
-              valuesEqual(saved.service, current.service)
-            );
+            return saved && valuesEqual(material(saved), material(current));
           });
           if (!match)
             throw new Error(

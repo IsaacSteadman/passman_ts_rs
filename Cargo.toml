@@ -5,6 +5,7 @@ resolver = "2"
 
 [package]
 name = "passman_ts_rs"
+default-run = "passman_ts_rs"
 version = "0.1.0"
 edition = "2024"
 

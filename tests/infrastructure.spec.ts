@@ -135,25 +135,27 @@ issue(SimpleNamespace(env="staging"))
     await cards.getByText("Verify copy and activate key").click();
     expect((await activated).ok()).toBe(true);
     await expect(cards).toContainText("Active backup recipient");
-    const archive = execFileSync(
-      "python3",
-      [
-        "-c",
-        `
+    const makeArchive = () =>
+      execFileSync(
+        "python3",
+        [
+          "-c",
+          `
 import runpy,sys,os
 from pathlib import Path
 p=Path(sys.argv[1])
 tool=runpy.run_path("deploy/passman-deploy")["archive_data"]
-(p/"staging").mkdir()
-(p/"release/bin").mkdir(parents=True)
-(p/"release/bin/passman_ts_rs").symlink_to(Path("target/debug/passman_ts_rs").resolve())
+(p/"staging").mkdir(exist_ok=True)
+(p/"release/bin").mkdir(parents=True, exist_ok=True)
+if not (p/"release/bin/passman_ts_rs").exists(): (p/"release/bin/passman_ts_rs").symlink_to(Path("target/debug/passman_ts_rs").resolve())
 tool.__globals__.update(BACKUPS=p,live_link=lambda env:p,live=lambda *_:("test","live"))
 print(tool("staging",{"keepBackups":15},p))
 `,
-        dir,
-      ],
-      { encoding: "utf8" },
-    ).trim();
+          dir,
+        ],
+        { encoding: "utf8" },
+      ).trim();
+    const archive = makeArchive();
     expect(archive).toMatch(/\.pmbackup$/);
     const personal = join(dir, "private.passman");
     await writeFile(personal, rescue);
@@ -162,6 +164,46 @@ print(tool("staging",{"keepBackups":15},p))
       ["--recover", personal, archive],
       { input: JSON.stringify(["", "offline-test"]) },
     );
+    async function saveChange(label: string) {
+      const saved = page.waitForResponse(
+        (r) => r.url().includes("/version?") && r.request().method() === "PUT",
+      );
+      await cards.getByText(label, { exact: true }).click();
+      expect((await saved).ok()).toBe(true);
+    }
+    await cards
+      .getByLabel("Recovery copy", { exact: true })
+      .setInputFiles(file);
+    await cards.getByPlaceholder("Recovery copy password").fill("offline-test");
+    await saveChange("Verify recovery copy");
+    await saveChange("Prepare new backup key pair");
+    await expect(cards).toContainText("Verify copy and activate key");
+    await page.check("[name=backup-mode][value=account]");
+    await page.fill("#backup-pass", pass);
+    const second = page.waitForEvent("download");
+    await page.click("[name=download-backup]");
+    const rotated = join(dir, "rotated.passman");
+    await (await second).saveAs(rotated);
+    await cards
+      .getByLabel("Recovery copy", { exact: true })
+      .setInputFiles(rotated);
+    await cards.getByPlaceholder("Original username").fill(user);
+    await cards.getByPlaceholder("Recovery copy password").fill(pass);
+    await saveChange("Verify copy and activate key");
+    const newer = makeArchive();
+    expect(() =>
+      execFileSync(
+        "target/debug/passman_ts_rs",
+        ["--recover", personal, newer],
+        { input: JSON.stringify(["", "offline-test"]), stdio: "pipe" },
+      ),
+    ).toThrow();
+    const recover = (path: string) =>
+      execFileSync("target/debug/passman_ts_rs", ["--recover", rotated, path], {
+        input: JSON.stringify([user, pass]),
+      });
+    expect(recover(archive)).toEqual(desktop);
+    expect(recover(newer).length).toBeGreaterThan(0);
     const encrypted = await readFile(archive);
     expect(encrypted.includes("writer-test")).toBe(false);
     await page.goto(url);

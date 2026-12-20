@@ -16,7 +16,7 @@ made at install and kept in its data directory.
 | data (each env's own user)   | `/var/lib/passman-ts-rs[-staging]/versions/<time>-<release>/`                           |
 | boot key release requests    | `/var/lib/passman-ts-rs[-staging]/boot-requests/` (not in backups or data versions)     |
 | config of the tool           | `/etc/passman-ts-rs/deploy.json` (root, 0600)                                           |
-| backups                      | `/var/backups/passman-ts-rs/<env>/<env>-<time>.tar.zst` (root, 0700)                    |
+| backups                      | `/var/backups/passman-ts-rs/<env>/ (.tar.zst or .pmbackup)` (root, 0700)                    |
 | units                        | `passman-ts-rs.service`, `passman-ts-rs-staging.service`, `passman-ts-rs-backup.timer` |
 | nginx                        | `/etc/nginx/conf.d/passman-ts-rs[-staging].conf`                                        |
 | the tool                     | `/usr/local/sbin/passman-deploy` (→ `/usr/local/lib/passman-ts-rs/<commit>-<time>/`)    |
@@ -120,12 +120,19 @@ so one link says both what release an environment runs and on which data.
    connection (a relay hop after that one would only pass on its own
    address).
 
-3. Build a release, then install from it and deploy it to staging:
+3. Follow the [release trust setup](../docs/release-trust.md) first. Install
+   the independently trusted verifier and public key, build, sign offline,
+   then verify the protected copy before executing anything from it.
 
    ```sh
    scripts/release.sh            # builds target/bundles/passman-ts-rs-<commit>
-   B=target/bundles/latest       # (a link to the newest bundle)
-   sudo $B/deploy/passman-deploy install --config deploy/deploy.json
+   # After signing offline, use an unused destination under /root.
+   B=/root/verified-release
+   sudo mkdir -m 0700 "$B" && sudo cp -R --no-preserve=ownership,mode /media/bundle/. "$B/" || exit 1
+   sudo chmod -R go-w "$B"
+   sudo chmod 0755 "$B/deploy/passman-deploy"
+   sudo /usr/local/bin/passman-release verify /usr/local/share/passman-ts-rs/owner.pub "$B"
+   sudo "$B/deploy/passman-deploy" install --config deploy/deploy.json
    sudo passman-deploy deploy staging $B
    sudo passman-deploy show-password staging   # to create accounts
    ```
@@ -136,7 +143,8 @@ so one link says both what release an environment runs and on which data.
 
 ```sh
 git commit …; scripts/release.sh   # as yourself: it needs cargo and npm
-sudo passman-deploy deploy staging target/bundles/latest
+# Sign the complete directory offline, then deploy the signed copy
+sudo passman-deploy deploy staging /root/verified-release
 # try it at the staging domain, then
 sudo passman-deploy promote
 ```

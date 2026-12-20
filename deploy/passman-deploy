@@ -54,6 +54,8 @@ INSTALLING = OPT / ".installing"
 ETC = Path("/etc/passman-ts-rs")
 CONFIG_FILE = ETC / "deploy.json"
 LIB = Path("/usr/local/lib/passman-ts-rs")
+VERIFIER = Path("/usr/local/bin/passman-release")
+OWNER_KEY = Path("/usr/local/share/passman-ts-rs/owner.pub")
 SBIN_LINK = Path("/usr/local/sbin/passman-deploy")
 BACKUPS = Path("/var/backups/passman-ts-rs")
 SYSTEMD_DIR = Path("/etc/systemd/system")
@@ -820,6 +822,24 @@ def check_bundle(bundle):
     return bundle, match.group(1)
 
 
+def protected(path, *, directory=False, access=0):
+    info = path.lstat()
+    kind = stat.S_ISDIR if directory else stat.S_ISREG
+    if (not kind(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022
+            or info.st_mode & access != access):
+        raise Fail(f"unsafe ownership, type or permissions: {path}")
+
+
+def verify_release(directory):
+    if not VERIFIER.is_file() or not OWNER_KEY.is_file():
+        raise Fail("install the trusted passman-release verifier and offline owner public key first")
+    for path in (VERIFIER, OWNER_KEY):
+        for parent in path.parents:
+            protected(parent, directory=True, access=0o001)
+        protected(path, access=0o005 if path == VERIFIER else 0o004)
+    run(VERIFIER, "verify", OWNER_KEY, directory)
+
+
 def add_release(bundle):
     bundle, commit = check_bundle(bundle)
     check_space(RELEASES, size_of(bundle))
@@ -827,6 +847,9 @@ def add_release(bundle):
     tmp = RELEASES / f".{release}.tmp"
     try:
         copy_tree(bundle, tmp)
+        verify_release(tmp)
+        if check_bundle(tmp)[1] != commit:
+            raise Fail("release changed during copy")
         put_in_place(tmp, RELEASES / release)
     finally:
         remove(tmp)
@@ -890,6 +913,7 @@ def activate(env, envs, state, release, action, source=None, prepared=None, emer
     error, Ctrl-C, SIGTERM), puts back exactly what ran before."""
     c = envs[env]
     unit = f"{c['unit']}.service"
+    verify_release(RELEASES / release)
     old_release, old_data = live(env, c)
 
     def protect_previous(stopped):
@@ -998,6 +1022,13 @@ def install_tool(here):
     tmp = LIB / f".{name}.tmp"
     try:
         copy_tree(here, tmp, only={"passman-deploy", "templates", "README.md", "onedrive.py"})
+        expected = json.loads(subprocess.check_output(
+            [VERIFIER, "manifest", OWNER_KEY, here.parent]))
+        for path in tmp.rglob("*"):
+            if path.is_file():
+                key = "deploy/" + path.relative_to(tmp).as_posix()
+                if hashlib.sha512(path.read_bytes()).hexdigest() != expected.get(key):
+                    raise Fail(f"copied installer file failed verification: {key}")
         put_in_place(tmp, LIB / name)
     finally:
         remove(tmp)
@@ -1006,6 +1037,16 @@ def install_tool(here):
 
 
 def cmd_install(args):
+    if tool_dir().parent != LIB:
+        # The external verifier must also be run before invoking this script.
+        # Require a protected source throughout installation, including templates.
+        root = tool_dir().parent
+        for parent in root.parents:
+            protected(parent, directory=True)
+        protected(root, directory=True)
+        for path in root.rglob("*"):
+            protected(path, directory=path.is_dir())
+        verify_release(root)
     make_dir(OPT, 0o755)
     make_dir(RELEASES, 0o755)
     if not LOCK_FILE.exists():
@@ -1025,6 +1066,10 @@ def cmd_install(args):
                 reconcile(state, old_envs)
             for env in ENVS:
                 o, n = old_envs[env], envs[env]
+                previous = live(env, o)[0] or old_layout(env, o)[0]
+                if previous:
+                    # Fail before replacing units or restarting an unsigned installation.
+                    verify_release(RELEASES / previous)
                 if state[env] and (o["unit"], o["user"]) != (n["unit"], n["user"]):
                     raise Fail(f"{env} is deployed as {o['unit']} (user {o['user']}): changing its "
                                "unit or user would start it on new, empty data. Keep them, or move "

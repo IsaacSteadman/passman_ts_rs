@@ -12,6 +12,7 @@ User=@@USER@@
 Group=@@USER@@
 # @@LIVE@@ is the deployment passman-deploy switched to: the release, and
 # a copy of the data made for it (under @@STATE_DIR@@/versions)
+ExecStartPre=/usr/local/bin/passman-release verify /usr/local/share/passman-ts-rs/owner.pub @@LIVE@@/release
 ExecStart=@@LIVE@@/release/bin/passman_ts_rs
 Environment=PASSMAN_ENVIRONMENT=@@ENV@@
 Environment=PASSMAN_CAPTURE_DIR=@@STATE_DIR@@

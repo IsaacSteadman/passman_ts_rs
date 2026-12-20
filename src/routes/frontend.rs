@@ -26,7 +26,23 @@ pub async fn frontend_handler(
 ) -> HttpResponse {
     match mode.as_ref() {
         FrontendMode::DevProxy(base_url) => dev_proxy(&req, body, base_url).await,
-        FrontendMode::StaticFiles(dir) => serve_static(&req, dir),
+        FrontendMode::StaticFiles(dir) => {
+            let name = match req.path() {
+                "/.well-known/passman/manifest" => "MANIFEST.json",
+                "/.well-known/passman/signature" => "MANIFEST.sig",
+                _ => return serve_static(&req, dir),
+            };
+            let Some(parent) = dir.parent() else {
+                return HttpResponse::NotFound().finish();
+            };
+            match tokio::fs::read(parent.join(name)).await {
+                Ok(bytes) => HttpResponse::Ok()
+                    .insert_header((CACHE_CONTROL, "no-store"))
+                    .content_type("application/octet-stream")
+                    .body(bytes),
+                Err(_) => HttpResponse::NotFound().finish(),
+            }
+        }
     }
 }
 

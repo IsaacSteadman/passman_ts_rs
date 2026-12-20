@@ -1,5 +1,9 @@
 # passman_ts_rs
 
+For deployment and recovery, see [signed releases and the verified web client](docs/release-trust.md),
+[deployment backups](deploy/README.md#deployment-recovery) and
+[direct Android approval](docs/boot-release.md#direct-android-recovery).
+
 ## Building
 
 This project builds against a patched tokio (adds `RwLock::upgrade`, see
@@ -83,11 +87,14 @@ Use a separate password for transfers to avoid disclosing your master password.
 
 Choose **Open offline backup** on the login screen or during Android setup.
 The viewer shows tables and enrollment names without contacting the server
-or importing the file. It closes after five minutes or when hidden. It
-cannot approve boot requests. The web app must already be available offline.
+or importing the file. It closes after five minutes or when hidden. The Android app
+also supports direct approval over a local connection. For offline use the
+web app must already be available or launched from a verified bundle.
 
 **OneDrive backup setup** in the web and Android apps and browser extension
-explains tenant provisioning. It does not connect an account or upload files.
+explains tenant provisioning. Enable uploads separately in the enrolled
+infrastructure vault after verifying an encrypted personal recovery copy.
+The Android reader can retrieve deployment archives without the live server.
 
 A full backup includes the personal vault's tables, history (including
 deleted values), revision, sharing identity and contacts, machine policies and

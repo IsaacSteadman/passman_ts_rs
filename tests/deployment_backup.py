@@ -79,6 +79,26 @@ class Backups(unittest.TestCase):
         self.assertEqual(len(list(self.target.glob("*.tar.zst"))), 2)
         self.assertIsNone(self.proc.poll())
 
+    def test_unsigned(self):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        cfg = self.root / "config"
+        cfg.touch()
+        envs = {env: self.c for env in self.api["ENVS"]}
+        fail = self.api["Fail"]
+        self.api.update(RELEASES=self.root, LIB=self.root, tool_dir=lambda: self.root / "tool",
+                        make_dir=Mock(), LOCK_FILE=cfg, Lock=lambda **_: nullcontext(),
+                        CONFIG_FILE=cfg, INSTALLING=self.root / "installing",
+                        load_config=lambda: envs, load_state=lambda: {}, reconcile=Mock(),
+                        verify_release=Mock(side_effect=fail("unsigned")), run=Mock(), write_file=Mock())
+        with self.assertRaisesRegex(fail, "unsigned"):
+            self.api["cmd_install"](SimpleNamespace(config=None))
+        self.api["verify_release"].assert_called_once_with(self.root / "current")
+        with self.assertRaisesRegex(fail, "unsigned"):
+            self.api["activate"]("production", envs, {}, "unsigned", "rollback")
+        self.api["write_file"].assert_not_called()
+        self.api["run"].assert_not_called()
+
     def test_predeploy(self):
         self.api["live"] = lambda *_: (None, "installed")
         self.assertEqual(self.api["backup"]("production", self.c, True), "nothing deployed")
@@ -90,7 +110,7 @@ class Backups(unittest.TestCase):
         ]:
             with self.subTest(env=env, old=old, emergency=emergency):
                 archive = Mock(side_effect=OSError("disk full"))
-                self.api.update(live=lambda *_: (old, "installed"), save_state=Mock(),
+                self.api.update(verify_release=Mock(), live=lambda *_: (old, "installed"), save_state=Mock(),
                     run=Mock(), set_live=Mock(), healthy=Mock(return_value=True), finish=Mock(),
                     go_back=Mock(), copy_version=Mock(), backup=archive)
                 def deploy():
