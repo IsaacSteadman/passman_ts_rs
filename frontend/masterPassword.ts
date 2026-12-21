@@ -1,25 +1,35 @@
-import { ZxcvbnFactory } from "@zxcvbn-ts/core";
-import * as common from "@zxcvbn-ts/language-common";
-import * as english from "@zxcvbn-ts/language-en";
+import type { ZxcvbnFactory } from "@zxcvbn-ts/core";
 
-// Bundled dictionaries work offline. Only evaluate newly chosen passwords.
-let estimator: ZxcvbnFactory | undefined;
+// The dictionaries load only when a new master password is chosen (the
+// service worker still caches them for offline use).
+let estimator: Promise<ZxcvbnFactory> | undefined;
 
-export function masterPasswordProblem(
+async function loadEstimator(): Promise<ZxcvbnFactory> {
+  const { createEstimator } = await import("./passwordEstimator");
+  return createEstimator();
+}
+
+/** Why `password` is too weak to be a master password, or null if it's
+ *  strong enough. A password that can't be checked is refused. */
+export async function masterPasswordProblem(
   username: string,
   password: string,
-): string | null {
-  estimator ??= new ZxcvbnFactory({
-    translations: english.translations,
-    graphs: common.adjacencyGraphs,
-    dictionary: { ...common.dictionary, ...english.dictionary },
-  });
-  const { score, feedback } = estimator.check(password, [username]);
+): Promise<string | null> {
+  let checker: ZxcvbnFactory;
+  try {
+    checker = await (estimator ??= loadEstimator());
+  } catch (e) {
+    estimator = undefined;
+    return `Couldn't load the password strength check (${e}). Try again.`;
+  }
+  const { score, feedback } = checker.check(password, [username]);
   if (score >= 3) return null;
   return [
     `Master password too weak (${score}/4, minimum 3/4).`,
     feedback.warning,
     ...feedback.suggestions,
     "Try four or more randomly chosen words.",
-  ].filter(Boolean).join(" ");
+  ]
+    .filter(Boolean)
+    .join(" ");
 }

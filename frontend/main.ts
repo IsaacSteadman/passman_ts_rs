@@ -260,7 +260,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       errorPanel.textContent = "Password cannot be empty.";
       return;
     }
-    const problem = masterPasswordProblem(username, password);
+    const problem = await masterPasswordProblem(username, password);
     if (problem) {
       errorPanel.textContent = problem;
       return;

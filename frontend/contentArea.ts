@@ -1107,7 +1107,7 @@ export function initContentArea(
       chgPassStatus.textContent = "New passwords do not match.";
       return;
     }
-    const problem = masterPasswordProblem(currentUsername, newPass);
+    const problem = await masterPasswordProblem(currentUsername, newPass);
     if (problem) {
       chgPassStatus.textContent = problem;
       return;
