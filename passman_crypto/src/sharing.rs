@@ -121,10 +121,10 @@ struct Bundle {
 impl Bundle {
     // One bundle version fixes both signature algorithms and the wrapping KEM.
     fn parse(bundle: &[u8]) -> Result<Self> {
-        anyhow::ensure!(
-            bundle.len() == BUNDLE_SIZE && bundle[0] == BUNDLE_VERSION,
-            "not an identity bundle"
-        );
+        if bundle.first().is_some_and(|&v| v != BUNDLE_VERSION) {
+            return Err(NeedsUpdate.into());
+        }
+        anyhow::ensure!(bundle.len() == BUNDLE_SIZE, "not an identity bundle");
         let (ed, rest) = bundle[1..].split_at(ED25519_PUBLIC_SIZE);
         let (dsa, xw) = rest.split_at(ML_DSA_PUBLIC_SIZE);
         let dsa = EncodedVerifyingKey::<MlDsa65>::try_from(dsa)
@@ -351,7 +351,69 @@ pub struct Member {
     pub manage: bool,
 }
 
-/// A version of a shared vault's member list (an epoch).
+/// A well-framed anchor or authenticated message needs a newer reader.
+#[derive(Debug)]
+pub struct NeedsUpdate;
+impl std::fmt::Display for NeedsUpdate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Update Passman to use this shared vault")
+    }
+}
+impl std::error::Error for NeedsUpdate {}
+
+// Frozen across all versions: raw JSON body then signature, domains
+// "record", "leave", "version". Versions append tables and history
+// (archives only history). Only records chain by prev. Leave and version
+// reference the verified epoch. Never interpret new payloads before auth.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordEnvelope {
+    pub v: u32,
+    pub vault_id: String,
+    pub seq: u64,
+    pub author: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub prev: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LeaveEnvelope {
+    v: u32,
+    vault_id: String,
+    seq: u64,
+    author: String,
+    member: String,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VersionEnvelope {
+    pub v: u32,
+    pub vault_id: String,
+    pub epoch: u64,
+    pub version: u64,
+    pub author: String,
+    pub rekey: bool,
+}
+
+pub fn anchor_body(bytes: &[u8]) -> Result<RecordBody> {
+    let envelope: RecordEnvelope = serde_json::from_slice(bytes)?;
+    anyhow::ensure!(
+        if envelope.seq == 0 {
+            envelope.prev.is_none()
+        } else {
+            envelope
+                .prev
+                .as_deref()
+                .is_some_and(|p| b64_decode(p, "hash").is_ok_and(|h| h.len() == 32))
+        },
+        "invalid anchor predecessor"
+    );
+    if envelope.v != 1 {
+        return Err(NeedsUpdate.into());
+    }
+    Ok(serde_json::from_slice(bytes)?)
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RecordBody {
@@ -422,17 +484,20 @@ pub fn verify_record(
     author_bundle: &[u8],
 ) -> Result<RecordBody> {
     let frames = decode_frames(wire, 2)?;
-    let body: RecordBody = serde_json::from_slice(frames[0])?;
-    ensure_canonical(&body, frames[0])?;
-    anyhow::ensure!(body.v == 1, "unsupported record version");
+    let body: RecordEnvelope = serde_json::from_slice(frames[0])?;
+    let first;
     let signer = match prev {
         None => {
             anyhow::ensure!(body.seq == 0 && body.prev.is_none(), "not a first record");
-            body.member(&body.author)
+            first = anchor_body(frames[0])?;
+            first.member(&body.author)
         }
         Some((prev, prev_wire)) => {
             anyhow::ensure!(body.vault_id == prev.vault_id, "record of another vault");
-            anyhow::ensure!(body.seq == prev.seq + 1, "records out of order");
+            anyhow::ensure!(
+                Some(body.seq) == prev.seq.checked_add(1),
+                "records out of order"
+            );
             anyhow::ensure!(
                 body.prev.as_deref() == Some(record_hash(prev_wire).as_str()),
                 "record doesn't follow the previous one"
@@ -442,7 +507,12 @@ pub fn verify_record(
     };
     let signer = signer.ok_or_else(|| anyhow::anyhow!("the author isn't a member"))?;
     anyhow::ensure!(signer.manage, "the author can't manage members");
-    check_record_signature(&body, signer, frames[0], frames[1], author_bundle)?;
+    check_record_signature(signer, frames[0], frames[1], author_bundle)?;
+    if body.v != 1 {
+        return Err(NeedsUpdate.into());
+    }
+    let body: RecordBody = serde_json::from_slice(frames[0])?;
+    ensure_canonical(&body, frames[0])?;
     check_record_contents(&body)?;
     Ok(body)
 }
@@ -455,22 +525,15 @@ pub fn verify_record(
 /// whether its managers are people they verified.
 pub fn verify_anchor_record(wire: &[u8], author_bundle: &[u8]) -> Result<RecordBody> {
     let frames = decode_frames(wire, 2)?;
-    let body: RecordBody = serde_json::from_slice(frames[0])?;
-    ensure_canonical(&body, frames[0])?;
-    anyhow::ensure!(body.v == 1, "unsupported record version");
+    let body = anchor_body(frames[0])?;
     if body.seq == 0 {
         return verify_record(None, wire, author_bundle);
     }
-    anyhow::ensure!(
-        body.prev
-            .as_deref()
-            .is_some_and(|p| b64_decode(p, "hash").is_ok_and(|h| h.len() == 32)),
-        "not a record that follows another"
-    );
     let signer = body
         .member(&body.author)
         .ok_or_else(|| anyhow::anyhow!("the author isn't a member"))?;
-    check_record_signature(&body, signer, frames[0], frames[1], author_bundle)?;
+    check_record_signature(signer, frames[0], frames[1], author_bundle)?;
+    ensure_canonical(&body, frames[0])?;
     check_record_contents(&body)?;
     Ok(body)
 }
@@ -478,7 +541,6 @@ pub fn verify_anchor_record(wire: &[u8], author_bundle: &[u8]) -> Result<RecordB
 /// Checks the record was signed by `signer` (as listed in the record that
 /// gave them the right to) with `author_bundle`.
 fn check_record_signature(
-    body: &RecordBody,
     signer: &Member,
     body_bytes: &[u8],
     signature: &[u8],
@@ -489,16 +551,17 @@ fn check_record_signature(
         "the author's identity doesn't match their verified fingerprint"
     );
     verify(author_bundle, "record", body_bytes, signature)?;
+    Ok(())
+}
+
+fn check_record_contents(body: &RecordBody) -> Result<()> {
     // so the oldest record kept after earlier ones are dropped still names
     // the identity that signed it
     anyhow::ensure!(
         body.member(&body.author).is_some(),
         "the author must stay a member"
     );
-    Ok(())
-}
 
-fn check_record_contents(body: &RecordBody) -> Result<()> {
     anyhow::ensure!(
         (1..=MAX_MEMBERS).contains(&body.members.len()),
         "a vault has 1 to {MAX_MEMBERS} members"
@@ -565,9 +628,7 @@ pub fn parse_leave(wire: &[u8]) -> Result<LeaveBody> {
 /// checked), signed with `author_bundle`, and returns it.
 pub fn verify_leave(record: &RecordBody, wire: &[u8], author_bundle: &[u8]) -> Result<LeaveBody> {
     let frames = decode_frames(wire, 2)?;
-    let body: LeaveBody = serde_json::from_slice(frames[0])?;
-    ensure_canonical(&body, frames[0])?;
-    anyhow::ensure!(body.v == 1, "unsupported statement version");
+    let body: LeaveEnvelope = serde_json::from_slice(frames[0])?;
     anyhow::ensure!(
         body.vault_id == record.vault_id,
         "statement of another vault"
@@ -589,6 +650,11 @@ pub fn verify_leave(record: &RecordBody, wire: &[u8], author_bundle: &[u8]) -> R
         "the author's identity doesn't match their verified fingerprint"
     );
     verify(author_bundle, "leave", frames[0], frames[1])?;
+    if body.v != 1 {
+        return Err(NeedsUpdate.into());
+    }
+    let body: LeaveBody = serde_json::from_slice(frames[0])?;
+    ensure_canonical(&body, frames[0])?;
     Ok(body)
 }
 
@@ -653,9 +719,7 @@ fn verify_version_frames(
     history: &[u8],
     author_bundle: &[u8],
 ) -> Result<VersionBody> {
-    let body: VersionBody = serde_json::from_slice(body_bytes)?;
-    ensure_canonical(&body, body_bytes)?;
-    anyhow::ensure!(matches!(body.v, 1 | 2), "unsupported version format");
+    let body: VersionEnvelope = serde_json::from_slice(body_bytes)?;
     anyhow::ensure!(body.vault_id == record.vault_id, "version of another vault");
     anyhow::ensure!(body.epoch == record.seq, "version of another epoch");
     let author = record
@@ -674,6 +738,11 @@ fn verify_version_frames(
         "the author's identity doesn't match their verified fingerprint"
     );
     verify(author_bundle, "version", body_bytes, signature)?;
+    if !matches!(body.v, 1 | 2) {
+        return Err(NeedsUpdate.into());
+    }
+    let body: VersionBody = serde_json::from_slice(body_bytes)?;
+    ensure_canonical(&body, body_bytes)?;
     if let Some(tables) = tables {
         anyhow::ensure!(
             b64_encode(&sha256(tables)) == body.tables_hash,

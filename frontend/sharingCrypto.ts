@@ -14,10 +14,9 @@ import {
   identity_bundle,
   identity_fingerprint,
   identity_generate,
-  leave_body,
+  identity_check,
   leave_sign,
   leave_verify,
-  record_body,
   record_hash,
   record_sign,
   record_verify,
@@ -211,9 +210,32 @@ export function safetyNumber(
 
 // ── Records ─────────────────────────────────────────────────────────────────
 
+export class SharedUpdate extends Failure {
+  constructor() {
+    super("update", "Update Passman to use this shared vault");
+  }
+}
+
+function checked<T>(verify: () => T, identity = false): T {
+  try {
+    return verify();
+  } catch (e) {
+    if (e instanceof Error && e.message === "PASSMAN_SHARED_UPDATE") {
+      if (identity)
+        throw new Failure("update", "Update Passman to use this identity.");
+      throw new SharedUpdate();
+    }
+    throw new Failure("invalid", String(e));
+  }
+}
+
+export function checkBundle(bundle: Uint8Array): void {
+  checked(() => identity_check(bundle), true);
+}
+
 /** A record's body, before it has been checked (to see who signed it). */
 export function unverifiedRecordBody(wire: Uint8Array): RecordBody {
-  return JSON.parse(record_body(wire)) as RecordBody;
+  return JSON.parse(decoder.decode(decodeFrames(wire, 2)[0])) as RecordBody;
 }
 
 /** The fingerprint the author of `wire` must have: as a manager in `prev`,
@@ -223,6 +245,7 @@ export function recordSignerFingerprint(
   wire: Uint8Array,
 ): string | null {
   const body = unverifiedRecordBody(wire);
+  if (!prev && body.v !== 1) verifyAnchorRecord(wire, new Uint8Array());
   const members = (prev?.body ?? body).members;
   return members.find((m) => m.username === body.author)?.fingerprint ?? null;
 }
@@ -234,7 +257,7 @@ export function verifyAnchorRecord(
   authorBundle: Uint8Array,
 ): VerifiedRecord {
   const body = JSON.parse(
-    record_verify_anchor(wire, authorBundle),
+    checked(() => record_verify_anchor(wire, authorBundle)),
   ) as RecordBody;
   return { body, wire };
 }
@@ -246,7 +269,9 @@ export function verifyRecord(
   authorBundle: Uint8Array,
 ): VerifiedRecord {
   const body = JSON.parse(
-    record_verify(prev?.wire ?? new Uint8Array(), wire, authorBundle),
+    checked(() =>
+      record_verify(prev?.wire ?? new Uint8Array(), wire, authorBundle),
+    ),
   ) as RecordBody;
   return { body, wire };
 }
@@ -286,6 +311,7 @@ export function newRecord(
     const bundle = bundles.get(member.username);
     if (bundle == null || fingerprintOf(bundle) !== member.fingerprint)
       throw new Error(`no verified identity for ${member.username}`);
+    checkBundle(bundle);
     keys[member.username] = toBase64Url(
       wrap_key(
         bundle,
@@ -396,7 +422,7 @@ export function verifyVersion(
   authorBundle: Uint8Array,
 ): VersionBody {
   return JSON.parse(
-    version_verify(record.wire, wire, authorBundle, false),
+    checked(() => version_verify(record.wire, wire, authorBundle, false)),
   ) as VersionBody;
 }
 
@@ -461,7 +487,7 @@ export function openArchive(
   authorBundle: Uint8Array,
   keys: EpochKeys,
 ): HistoryEntry[] {
-  version_verify(record.wire, wire, authorBundle, true);
+  checked(() => version_verify(record.wire, wire, authorBundle, true));
   const [, , history] = decodeFrames(wire, 3);
   return JSON.parse(
     decoder.decode(decryptBlob(keys.history, history)),
@@ -510,7 +536,7 @@ export function signLeave(
 
 /** A leave statement's body, before it has been checked. */
 export function unverifiedLeaveBody(wire: Uint8Array): LeaveBody {
-  return JSON.parse(leave_body(wire)) as LeaveBody;
+  return JSON.parse(decoder.decode(decodeFrames(wire, 2)[0])) as LeaveBody;
 }
 
 /** Checks a leave statement made in the epoch `record` started (throws if
@@ -520,5 +546,7 @@ export function verifyLeave(
   wire: Uint8Array,
   authorBundle: Uint8Array,
 ): LeaveBody {
-  return JSON.parse(leave_verify(record.wire, wire, authorBundle)) as LeaveBody;
+  return JSON.parse(
+    checked(() => leave_verify(record.wire, wire, authorBundle)),
+  ) as LeaveBody;
 }

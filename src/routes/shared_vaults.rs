@@ -93,6 +93,9 @@ fn conflict(type_: &str, message: &str) -> HttpResponse {
 
 /// Something a member's browser would refuse too.
 fn invalid(e: anyhow::Error) -> HttpResponse {
+    if e.is::<sharing::NeedsUpdate>() {
+        return HttpResponse::BadRequest().json(json!({"type":"server-update-required"}));
+    }
     HttpResponse::BadRequest().json(json!({
         "type": "E_INVALID",
         "message": format!("{e}")
@@ -455,7 +458,12 @@ pub async fn put_identity(
         return e;
     }
     let bundle = match base64_decode(&body.bundle) {
-        Some(b) if sharing::check_bundle(&b).is_ok() => b,
+        Some(b) => {
+            if let Err(e) = sharing::check_bundle(&b) {
+                return invalid(e);
+            }
+            b
+        }
         _ => {
             return HttpResponse::BadRequest().json(json!({
                 "type": "E_BAD_REQUEST",
@@ -1105,13 +1113,6 @@ pub async fn leave(
         Err(e) => return e,
         Ok(o) => o,
     };
-    let claimed = match sharing::parse_leave(&body.data) {
-        Err(e) => return invalid(e),
-        Ok(o) => o,
-    };
-    if claimed.author != params.username {
-        return invalid(anyhow::anyhow!("the statement must be yours"));
-    }
     let shared = &app_state.shared_vaults;
     let mut state = match write_vault(lock, &params.username).await {
         Err(e) => return e,
@@ -1129,6 +1130,9 @@ pub async fn leave(
         Err(e) => return invalid(e),
         Ok(o) => o,
     };
+    if statement.author != params.username {
+        return invalid(anyhow::anyhow!("the statement must be yours"));
+    }
     if let Err(e) = check_time(statement.time) {
         return e;
     }

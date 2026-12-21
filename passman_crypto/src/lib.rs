@@ -302,6 +302,9 @@ pub fn account_keys(username: &str, password: &str, suite: f64) -> Result<Vec<u8
 // passed as their signed bytes, and their bodies returned as JSON.
 
 fn js_err(e: anyhow::Error) -> JsError {
+    if e.is::<sharing::NeedsUpdate>() {
+        return JsError::new("PASSMAN_SHARED_UPDATE");
+    }
     JsError::new(&e.to_string())
 }
 
@@ -347,6 +350,11 @@ pub fn release_verify(public: &[u8], manifest: &[u8], signature: &[u8]) -> Resul
 #[wasm_bindgen]
 pub fn identity_generate() -> Vec<u8> {
     Zeroizing::new(sharing::generate_identity_secret()).to_vec()
+}
+
+#[wasm_bindgen]
+pub fn identity_check(bundle: &[u8]) -> Result<(), JsError> {
+    sharing::check_bundle(bundle).map_err(js_err)
 }
 
 /// The public bundle of an identity secret.

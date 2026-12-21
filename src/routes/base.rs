@@ -43,12 +43,24 @@ pub struct UserDataHeader {
     pub hash: [u8; HASH_SIZE],
 }
 
+#[derive(Debug)]
+struct FutureHeader;
+impl std::fmt::Display for FutureHeader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Update Passman to read this account header")
+    }
+}
+impl std::error::Error for FutureHeader {}
+
 impl UserDataHeader {
     const VERSION: u32 = 3;
     /// Size on disk: the u32 version and suite, then the hash.
     pub const SIZE: usize = 8 + HASH_SIZE;
     pub async fn from_reader(f: &mut tokio::fs::File) -> anyhow::Result<Self> {
         let version = f.read_u32_le().await?;
+        if version > Self::VERSION {
+            return Err(FutureHeader.into());
+        }
         if version != Self::VERSION {
             anyhow::bail!("Expected exactly version {}", Self::VERSION);
         }
@@ -191,6 +203,10 @@ impl AppState {
             Ok(o) => o,
         };
         let udh = match UserDataHeader::from_reader(&mut read_file).await {
+            Err(e) if e.is::<FutureHeader>() => {
+                return Err(HttpResponse::InternalServerError()
+                    .json(json!({"type":"server-update-required"})));
+            }
             Err(e) => {
                 eprintln!(
                     "Error occured attempting to read\n  e={e:?}\n  username={username:?}\n  path={user_path:?}"

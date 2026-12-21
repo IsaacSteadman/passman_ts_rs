@@ -6,7 +6,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use passman_crypto::{
     archive,
-    sharing::{self, RecordBody, VersionBody, decode_frames},
+    sharing::{self, RecordBody, VersionEnvelope, decode_frames},
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -35,7 +35,7 @@ fn load(data: &Path, env: &str) -> Result<Option<(Config, [u8; 32])>> {
         return Ok(None);
     }
     let wire = fs::read(vault.join("current"))?;
-    let version: VersionBody = serde_json::from_slice(decode_frames(&wire, 4)?[0])?;
+    let version: VersionEnvelope = serde_json::from_slice(decode_frames(&wire, 4)?[0])?;
     let bundle = |r: &RecordBody, user: &str| -> Result<Vec<u8>> {
         let member = r
             .member(user)
@@ -50,10 +50,12 @@ fn load(data: &Path, env: &str) -> Result<Option<(Config, [u8; 32])>> {
     let mut previous: Option<(RecordBody, Vec<u8>)> = None;
     for epoch in epochs {
         let bytes = fs::read(vault.join("records").join(epoch.to_string()))?;
-        let claimed: RecordBody = serde_json::from_slice(decode_frames(&bytes, 2)?[0])?;
+        let raw_body = decode_frames(&bytes, 2)?[0];
         let checked = if let Some((r, raw)) = &previous {
+            let claimed: sharing::RecordEnvelope = serde_json::from_slice(raw_body)?;
             sharing::verify_record(Some((r, raw)), &bytes, &bundle(r, &claimed.author)?)?
         } else {
+            let claimed = sharing::anchor_body(raw_body)?;
             sharing::verify_anchor_record(&bytes, &bundle(&claimed, &claimed.author)?)?
         };
         ensure!(epoch == checked.seq, "invalid record position");

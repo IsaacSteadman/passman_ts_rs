@@ -203,8 +203,23 @@ export class SharingClient {
     const bytes = fromBase64Url(bundle);
     if (sc.fingerprintOf(bytes) !== fingerprint)
       throw new TamperError("the server sent the wrong identity");
+    sc.checkBundle(bytes);
     this.bundles.set(fingerprint, bytes);
     return bytes;
+  }
+
+  async signerBundle(fingerprint: string): Promise<Uint8Array> {
+    try {
+      return await this.bundleByFingerprint(fingerprint);
+    } catch (e) {
+      if (
+        e instanceof Failure &&
+        e.kind === "update" &&
+        !(e instanceof ServerError)
+      )
+        throw new sc.SharedUpdate();
+      throw e;
+    }
   }
 
   /** A user's current identity, or null if they haven't set up sharing. */
@@ -219,6 +234,7 @@ export class SharingClient {
     const { bundle } = (await response.json()) as { bundle: string };
     const bytes = fromBase64Url(bundle);
     const fingerprint = sc.fingerprintOf(bytes);
+    sc.checkBundle(bytes);
     this.bundles.set(fingerprint, bytes);
     return { bundle: bytes, fingerprint };
   }
@@ -263,6 +279,7 @@ export class SharedVault {
   /** An invitation the user hasn't accepted: the vault is shown as one, and
    *  isn't saved to, changed or kept on the device. */
   pending = false;
+  needsUpdate = false;
   // The local chain remains authoritative until explicit re-acceptance.
   disconnected = false;
   /** Members leaving whose signed statement checked out. */
@@ -297,6 +314,7 @@ export class SharedVault {
     return (
       classifyVault(this.data) === "writable" &&
       !this.pending &&
+      !this.needsUpdate &&
       !this.disconnected &&
       (this.me?.write ?? false) &&
       this.info?.writable !== false
@@ -307,6 +325,7 @@ export class SharedVault {
     return (
       classifyVault(this.data) === "writable" &&
       !this.pending &&
+      !this.needsUpdate &&
       !this.disconnected &&
       (this.me?.manage ?? false) &&
       this.info?.writable !== false
@@ -468,10 +487,11 @@ export class SharedVault {
   ): SharedVault {
     checkRecord(cached);
     checkVault(cached, true);
-    const records = cached.records.map((wire) => ({
-      wire,
-      body: sc.unverifiedRecordBody(wire),
-    }));
+    const records = cached.records.map((wire) => {
+      const body = sc.unverifiedRecordBody(wire);
+      if (body.v !== 1) throw new sc.SharedUpdate();
+      return { wire, body };
+    });
     const keysFor = (epoch: number) => {
       const record = records.find((r) => r.body.seq === epoch);
       if (record == null) throw new Error(`no record of epoch ${epoch}`);
@@ -502,6 +522,8 @@ export class SharedVault {
       data,
     );
     vault.cached = true;
+    vault.needsUpdate = cached.needsUpdate ?? false;
+    if (vault.needsUpdate) vault.status = new sc.SharedUpdate().message;
     vault.disconnected = cached.disconnected ?? false;
     if (vault.disconnected)
       vault.status =
@@ -538,7 +560,9 @@ export class SharedVault {
     const all = [...known];
     for (const [index, encoded] of records.entries()) {
       const wire = fromBase64Url(encoded);
-      const seq = sc.unverifiedRecordBody(wire).seq;
+      const { seq, vaultId } = sc.unverifiedRecordBody(wire);
+      if (vaultId !== id)
+        throw new TamperError("the member list belongs to another vault");
       if (seq !== from + index)
         throw new RecordGap("member list sequence does not match the response");
       const prev = all[all.length - 1] ?? null;
@@ -547,7 +571,7 @@ export class SharedVault {
         throw new RecordGap(
           "a change to the member list wasn't made by a member",
         );
-      const bundle = await client.bundleByFingerprint(fingerprint);
+      const bundle = await client.signerBundle(fingerprint);
       try {
         all.push(
           prev == null && seq > 0
@@ -555,6 +579,7 @@ export class SharedVault {
             : sc.verifyRecord(prev, wire, bundle),
         );
       } catch (e) {
+        if (e instanceof sc.SharedUpdate) throw e;
         throw new RecordGap(`a change to the member list is invalid: ${e}`);
       }
     }
@@ -576,6 +601,8 @@ export class SharedVault {
     const wire = new Uint8Array(await response.arrayBuffer());
     const claimed = sc.unverifiedVersionBody(wire);
     const record = records[records.length - 1];
+    if (previous && claimed.version < previous.body.version)
+      throw new TamperError("the server sent an older version of the vault");
     if (claimed.epoch !== record.body.seq)
       throw new TamperError("the vault doesn't match its member list");
     const author = record.body.members.find(
@@ -585,15 +612,14 @@ export class SharedVault {
       throw new TamperError(
         "the vault was saved by someone who isn't a member",
       );
-    const bundle = await client.bundleByFingerprint(author.fingerprint);
+    const bundle = await client.signerBundle(author.fingerprint);
     let body: sc.VersionBody;
     try {
       body = sc.verifyVersion(record, wire, bundle);
     } catch (e) {
+      if (e instanceof sc.SharedUpdate) throw e;
       throw new TamperError(`the vault is invalid: ${e}`);
     }
-    if (previous && body.version < previous.body.version)
-      throw new TamperError("the server sent an older version of the vault");
     const opened = { wire, ...sc.decryptVersion(wire, keys) };
     // a manager who can't write may only re-encrypt the tables when changing
     // the member list; this device can check that if it has the version before
@@ -640,12 +666,7 @@ export class SharedVault {
         this.records,
       );
     } catch (e) {
-      if (
-        e instanceof OfflineError ||
-        e instanceof ServerError ||
-        e instanceof RecordGap
-      )
-        throw e;
+      if (e instanceof Failure) throw e;
       throw new RecordGap(`invalid member lists: ${e}`);
     }
     if (records[records.length - 1].body.seq < minimum)
@@ -667,12 +688,21 @@ export class SharedVault {
     );
   }
 
-  private enqueue(task: () => Promise<void>): Promise<void> {
-    this.queue = this.queue.then(task).catch((e) => this.fail(e));
+  private enqueue(task: () => Promise<void>, refresh = false): Promise<void> {
+    this.queue = this.queue
+      .then(() => (this.needsUpdate && !refresh ? undefined : task()))
+      .catch((e) => this.fail(e));
     return this.queue;
   }
 
   private fail(e: unknown): void {
+    if (this.needsUpdate || e instanceof sc.SharedUpdate) {
+      this.needsUpdate = true;
+      this.status = new sc.SharedUpdate().message;
+      this.persist();
+      this.onChange();
+      return;
+    }
     if (e instanceof RecordGap) {
       if (!this.pending || this.cached) {
         this.disconnected = true;
@@ -695,7 +725,7 @@ export class SharedVault {
 
   /** The server no longer lists the vault for this user. */
   markRemoved(): void {
-    if (this.removed || this.disconnected) return;
+    if (this.needsUpdate || this.removed || this.disconnected) return;
     this.lose();
     this.onChange();
   }
@@ -713,14 +743,21 @@ export class SharedVault {
   sync(info: ServerVaultInfo): Promise<void> {
     return this.enqueue(async () => {
       this.info = info;
+      if (
+        this.needsUpdate &&
+        info.seq <= this.latest.body.seq &&
+        info.etag === sc.versionEtag(this.synced.body)
+      )
+        return;
       if (this.disconnected) return this.onChange();
       if (info.seq < this.latest.body.seq)
         throw new RecordGap("the server sent an older member list");
       if (info.seq > this.latest.body.seq) await this.pullRecords(info.seq);
       if (this.removed) return this.lose();
       this.refreshPending();
-      if (info.etag !== sc.versionEtag(this.synced.body))
+      if (this.needsUpdate || info.etag !== sc.versionEtag(this.synced.body))
         await this.pullVersion();
+      this.needsUpdate = false;
       this.status = "";
       this.leaving = await this.checkLeaving(info);
       this.persist();
@@ -733,7 +770,7 @@ export class SharedVault {
           ),
         );
       this.onChange();
-    });
+    }, true);
   }
 
   /** The members the server says are leaving whose statement (by them or a
@@ -768,6 +805,7 @@ export class SharedVault {
 
   /** Records a change made in the tables and saves it. */
   record(entry: HistoryEntry): Promise<void> {
+    if (this.needsUpdate) throw new sc.SharedUpdate();
     checkVault(this.data, true);
     this.data.history.push(entry);
     if (this.data.history.length > HISTORY_LIMIT)
@@ -778,12 +816,14 @@ export class SharedVault {
   /** Removes entries from the current epoch's history and saves (past
    *  epochs' archived history can't be changed). */
   deleteHistory(entries: HistoryEntry[]): Promise<void> {
+    if (this.needsUpdate) throw new sc.SharedUpdate();
     checkVault(this.data, true);
     this.data.history = withoutEntries(this.data.history, entries);
     return this.save();
   }
 
   save(): Promise<void> {
+    if (this.needsUpdate) throw new sc.SharedUpdate();
     checkVault(this.data, true);
     this.persist();
     return this.enqueue(async () => {
@@ -1170,6 +1210,7 @@ export class SharedVault {
    *  manager is removing) is leaving: they can no longer open it, and a
    *  manager's browser removes them with a new key. */
   async sendLeave(member: string): Promise<void> {
+    if (this.needsUpdate) throw new sc.SharedUpdate();
     const statement = sc.signLeave(
       this.client.identitySecret(),
       this.latest,
@@ -1189,6 +1230,7 @@ export class SharedVault {
   }
 
   async deleteVault(): Promise<void> {
+    if (this.needsUpdate) throw new sc.SharedUpdate();
     await this.client.ok("DELETE", `/shared-vaults/${this.id}`);
     this.removed = true;
     await this.forget();
@@ -1243,6 +1285,7 @@ export class SharedVault {
       id: sharedVaultCacheId(account, this.id),
       account,
       vaultId: this.id,
+      needsUpdate: this.needsUpdate,
       disconnected: this.disconnected,
       records: this.records.map((r) => r.wire),
       sealedEpoch:

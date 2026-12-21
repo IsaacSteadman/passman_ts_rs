@@ -541,7 +541,7 @@ export function initSharedVaultsPanel(
         return;
       }
       this.details.classList.toggle("pm-invitation", vault.pending);
-      if (vault.pending && !vault.disconnected) {
+      if (vault.pending && !vault.disconnected && !vault.needsUpdate) {
         this.renderInvitation();
         return;
       }
@@ -1177,7 +1177,7 @@ export function initSharedVaultsPanel(
     private renderActions(): void {
       const { vault } = this;
       this.actionsDiv.replaceChildren();
-      if (vault.removed) return;
+      if (vault.removed || vault.needsUpdate) return;
       if (vault.disconnected) {
         this.draft = null;
         const review = button("Review missing history");

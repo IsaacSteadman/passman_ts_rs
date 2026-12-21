@@ -38,11 +38,13 @@ export class ServerError extends Failure {
     super(
       refusal?.kind ?? kind,
       refusal?.message ??
-        (kind === "server"
-          ? `${messages.server} (${status}) ${detail}`
-          : kind === "credentials" && type === "E_SERVER_NS"
-            ? "Check the server password and namespace."
-            : messages[kind]),
+        (type === "server-update-required"
+          ? "The server needs an update before this change can be saved."
+          : kind === "server"
+            ? `${messages.server} (${status}) ${detail}`
+            : kind === "credentials" && type === "E_SERVER_NS"
+              ? "Check the server password and namespace."
+              : messages[kind]),
     );
   }
 }
