@@ -125,8 +125,9 @@ pub fn open_into(
     let key = keys
         .chunks_exact(32)
         .find_map(|s| sharing::unwrap_key(s, wrapped, MAGIC).ok())
+        .map(zeroize::Zeroizing::new)
         .context("no matching recovery key in this copy")?;
-    let mut dec = DecryptorBE32::<XChaCha20Poly1305>::new(&key.into(), prefix.into());
+    let mut dec = DecryptorBE32::<XChaCha20Poly1305>::new(&(*key).into(), prefix.into());
     let mut remaining = len - (header_len + SIGNATURE_SIZE) as u64;
     let mut chunk = vec![0; CHUNK + 16];
     while remaining > chunk.len() as u64 {
@@ -153,9 +154,55 @@ pub fn open_into(
     Ok(())
 }
 
+/// Unlock a browser-generated personal recovery copy using its existing KDF.
+pub fn unlock(password: &str, salt: &[u8], data: &[u8]) -> Result<Vec<u8>> {
+    use chacha20poly1305::{
+        XNonce,
+        aead::{Aead, KeyInit},
+    };
+    let mut key = zeroize::Zeroizing::new([0; crate::HASH_SIZE]);
+    ensure!(
+        salt.len() == key.len() && data.len() >= 40,
+        "invalid recovery copy"
+    );
+    crate::derive_into(
+        &crate::Argon2Params::new()?.make(),
+        password,
+        salt,
+        &mut key[..],
+    )
+    .map_err(|_| anyhow::anyhow!("password derivation failed"))?;
+    XChaCha20Poly1305::new((&key[..32]).into())
+        .decrypt(XNonce::from_slice(&data[..24]), &data[24..])
+        .map_err(|_| anyhow::anyhow!("incorrect credentials or damaged recovery copy"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unlock_matches_browser_key_derivation() {
+        use chacha20poly1305::{
+            XNonce,
+            aead::{Aead, KeyInit},
+        };
+        let salt = [7; crate::HASH_SIZE];
+        let key = crate::derive_key("recovery password", &salt).unwrap();
+        let nonce = [9; 24];
+        let mut data = nonce.to_vec();
+        data.extend(
+            XChaCha20Poly1305::new((&key[..32]).into())
+                .encrypt(XNonce::from_slice(&nonce), &b"recovery copy"[..])
+                .unwrap(),
+        );
+        assert_eq!(
+            unlock("recovery password", &salt, &data).unwrap(),
+            b"recovery copy"
+        );
+        assert!(unlock("wrong password", &salt, &data).is_err());
+    }
+
     #[test]
     fn round_trip() {
         let recipient = sharing::identity_bundle(&[2; 32]).unwrap();
@@ -175,24 +222,4 @@ mod tests {
             assert!(open(&data, &[2; 32], &signer).is_err());
         }
     }
-}
-
-/// Unlock a browser-generated personal recovery copy using its existing KDF.
-pub fn unlock(password: &str, salt: &[u8], data: &[u8]) -> Result<Vec<u8>> {
-    use chacha20poly1305::{
-        XNonce,
-        aead::{Aead, KeyInit},
-    };
-    let mut key = [0; crate::HASH_SIZE];
-    ensure!(
-        salt.len() == key.len() && data.len() >= 40,
-        "invalid recovery copy"
-    );
-    crate::Argon2Params::new()?
-        .make()
-        .hash_password_into(password.as_bytes(), salt, &mut key)
-        .map_err(|_| anyhow::anyhow!("password derivation failed"))?;
-    XChaCha20Poly1305::new((&key[..32]).into())
-        .decrypt(XNonce::from_slice(&data[..24]), &data[24..])
-        .map_err(|_| anyhow::anyhow!("incorrect credentials or damaged recovery copy"))
 }

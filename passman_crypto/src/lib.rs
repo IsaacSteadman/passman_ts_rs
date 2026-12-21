@@ -138,7 +138,7 @@ pub fn xchacha20_decrypt(key: &[u8], nonce: &[u8], ciphertext: &[u8]) -> Result<
 use zeroize::{Zeroize, Zeroizing};
 
 // Own the scratch space so it is wiped on both success and error.
-fn derive_into(
+pub(crate) fn derive_into(
     argon: &argon2::Argon2<'_>,
     password: &str,
     salt: &[u8],
@@ -638,16 +638,21 @@ pub fn archive_open(data: &[u8], keys: &[u8], signer: &[u8]) -> Result<Vec<u8>, 
     archive::open(data, keys, signer).map_err(js_err)
 }
 
-#[test]
-fn account_keys_known_answer() {
-    let bytes = account_keys("alice", "test password").unwrap();
-    assert_eq!(
-        bytes.iter().map(|b| format!("{b:02x}")).collect::<String>(),
-        concat!(
-            "f12a0031797e2c0fa70cee437d7785222534f3a000ab93d5b4d036df6aebe0d2",
-            "f355b5f3cbab988db7accd2f9edd7b75b729ea1d57927600bb1d7452e48ddb11",
-            "8f2f16b998d0c6381d2367d120ada14ed567eacf6261b7e61712ce2ba49b60bc",
-            "4424a59a69a3a80b4055f7140a8085b32934eb407c46931920d84d5c1f6b4c21",
-        )
-    );
+#[cfg(test)]
+mod known_answer {
+    use super::*;
+
+    #[test]
+    fn account_keys_known_answer() {
+        let bytes = account_keys("alice", "test password").unwrap();
+        assert_eq!(
+            bytes.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            concat!(
+                "f12a0031797e2c0fa70cee437d7785222534f3a000ab93d5b4d036df6aebe0d2",
+                "f355b5f3cbab988db7accd2f9edd7b75b729ea1d57927600bb1d7452e48ddb11",
+                "8f2f16b998d0c6381d2367d120ada14ed567eacf6261b7e61712ce2ba49b60bc",
+                "4424a59a69a3a80b4055f7140a8085b32934eb407c46931920d84d5c1f6b4c21",
+            )
+        );
+    }
 }
