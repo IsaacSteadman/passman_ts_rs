@@ -135,6 +135,19 @@ pub fn xchacha20_decrypt(key: &[u8], nonce: &[u8], ciphertext: &[u8]) -> Result<
         .map_err(|_| JsError::new("decryption failed: authentication tag mismatch or corrupt data"))
 }
 
+use zeroize::{Zeroize, Zeroizing};
+
+// Own the scratch space so it is wiped on both success and error.
+fn derive_into(
+    argon: &argon2::Argon2<'_>,
+    password: &str,
+    salt: &[u8],
+    output: &mut [u8],
+) -> Result<(), argon2::Error> {
+    let mut blocks = Zeroizing::new(vec![argon2::Block::default(); argon.params().block_count()]);
+    argon.hash_password_into_with_memory(password.as_bytes(), salt, output, &mut blocks[..])
+}
+
 /// the provided `salt` (must be exactly `hash_size()` = 64 bytes).
 ///
 /// Returns the raw key bytes as a `Uint8Array`.  Throws a JS `Error` if the
@@ -153,9 +166,8 @@ pub fn derive_key(password: &str, salt: &[u8]) -> Result<Vec<u8>, JsError> {
     let salt_arr: &[u8; HASH_SIZE] = salt.try_into().unwrap();
     let params = Argon2Params::new().map_err(|e| JsError::new(&e.to_string()))?;
     let argon2 = params.make();
-    let mut output = [0u8; HASH_SIZE];
-    argon2
-        .hash_password_into(password.as_bytes(), salt_arr, &mut output)
+    let mut output = Zeroizing::new([0u8; HASH_SIZE]);
+    derive_into(&argon2, password, salt_arr, &mut output[..])
         .map_err(|e| JsError::new(&format!("{e:?}")))?;
     Ok(output.to_vec())
 }
@@ -181,6 +193,13 @@ pub struct AccountKeys {
     pub encryption_key: [u8; HASH_SIZE],
 }
 
+impl Drop for AccountKeys {
+    fn drop(&mut self) {
+        self.auth_key.zeroize();
+        self.encryption_key.zeroize();
+    }
+}
+
 /// The Argon2 salt of `username`'s account.
 fn account_salt(username: &str) -> [u8; HASH_SIZE] {
     Sha512::new()
@@ -197,13 +216,16 @@ fn account_salt(username: &str) -> [u8; HASH_SIZE] {
 /// key, from which the encryption key can't be computed; guessing the
 /// password takes one Argon2id per guess either way.
 pub fn derive_account_keys(username: &str, password: &str) -> anyhow::Result<AccountKeys> {
-    let mut master = [0u8; HASH_SIZE];
-    Argon2Params::new()?
-        .make()
-        .hash_password_into(password.as_bytes(), &account_salt(username), &mut master)
-        .map_err(|e| anyhow::anyhow!("Argon2 failed: {e:?}"))?;
-    let hkdf = Hkdf::<Sha512>::new(Some(ACCOUNT_HKDF_SALT), &master);
-    master.fill(0);
+    let mut master = Zeroizing::new([0u8; HASH_SIZE]);
+    derive_into(
+        &Argon2Params::new()?.make(),
+        password,
+        &account_salt(username),
+        &mut master[..],
+    )
+    .map_err(|e| anyhow::anyhow!("Argon2 failed: {e:?}"))?;
+    let hkdf = Hkdf::<Sha512>::new(Some(ACCOUNT_HKDF_SALT), &master[..]);
+    drop(master);
     let mut keys = AccountKeys {
         auth_key: [0; HASH_SIZE],
         encryption_key: [0; HASH_SIZE],
@@ -285,7 +307,7 @@ pub fn release_verify(public: &[u8], manifest: &[u8], signature: &[u8]) -> Resul
 /// Generates the secret of a new sharing identity (32 bytes).
 #[wasm_bindgen]
 pub fn identity_generate() -> Vec<u8> {
-    sharing::generate_identity_secret().to_vec()
+    Zeroizing::new(sharing::generate_identity_secret()).to_vec()
 }
 
 /// The public bundle of an identity secret.
@@ -311,12 +333,12 @@ pub fn safety_number(
 
 #[wasm_bindgen]
 pub fn epoch_secret_generate() -> Vec<u8> {
-    sharing::generate_epoch_secret().to_vec()
+    Zeroizing::new(sharing::generate_epoch_secret()).to_vec()
 }
 
 #[wasm_bindgen]
 pub fn epoch_subkey(epoch_secret: &[u8], label: &str) -> Vec<u8> {
-    sharing::epoch_subkey(epoch_secret, label).to_vec()
+    Zeroizing::new(sharing::epoch_subkey(epoch_secret, label)).to_vec()
 }
 
 #[wasm_bindgen]
@@ -332,7 +354,7 @@ pub fn wrap_key(bundle: &[u8], key: &[u8], context: &[u8]) -> Result<Vec<u8>, Js
 #[wasm_bindgen]
 pub fn unwrap_key(secret: &[u8], wrapped: &[u8], context: &[u8]) -> Result<Vec<u8>, JsError> {
     sharing::unwrap_key(secret, wrapped, context)
-        .map(|k| k.to_vec())
+        .map(|k| Zeroizing::new(k).to_vec())
         .map_err(js_err)
 }
 
@@ -512,7 +534,7 @@ pub fn key_verify(spki: &[u8], data: &[u8], signature: &[u8]) -> bool {
 /// A new secret for a hybrid signing key (the vault's release key, VK).
 #[wasm_bindgen]
 pub fn boot_signing_secret() -> Vec<u8> {
-    boot::HybridSigner::generate_secret().to_vec()
+    Zeroizing::new(boot::HybridSigner::generate_secret()).to_vec()
 }
 
 #[wasm_bindgen]
@@ -591,7 +613,7 @@ pub fn boot_make_response(
 
 #[wasm_bindgen]
 pub fn push_secret_generate() -> Vec<u8> {
-    push::generate_secret().to_vec()
+    Zeroizing::new(push::generate_secret()).to_vec()
 }
 
 #[wasm_bindgen]
@@ -607,11 +629,25 @@ pub fn push_decapsulate(
     subscription_id: &str,
 ) -> Result<Vec<u8>, JsError> {
     push::decapsulate(secret, ciphertext, subscription_id)
-        .map(|k| k.to_vec())
+        .map(|k| Zeroizing::new(k).to_vec())
         .map_err(js_err)
 }
 
 #[wasm_bindgen]
 pub fn archive_open(data: &[u8], keys: &[u8], signer: &[u8]) -> Result<Vec<u8>, JsError> {
     archive::open(data, keys, signer).map_err(js_err)
+}
+
+#[test]
+fn account_keys_known_answer() {
+    let bytes = account_keys("alice", "test password").unwrap();
+    assert_eq!(
+        bytes.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+        concat!(
+            "f12a0031797e2c0fa70cee437d7785222534f3a000ab93d5b4d036df6aebe0d2",
+            "f355b5f3cbab988db7accd2f9edd7b75b729ea1d57927600bb1d7452e48ddb11",
+            "8f2f16b998d0c6381d2367d120ada14ed567eacf6261b7e61712ce2ba49b60bc",
+            "4424a59a69a3a80b4055f7140a8085b32934eb407c46931920d84d5c1f6b4c21",
+        )
+    );
 }

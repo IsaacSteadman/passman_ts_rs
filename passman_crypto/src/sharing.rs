@@ -52,6 +52,8 @@ pub const EPOCH_SECRET_SIZE: usize = 32;
 /// The most members a shared vault can have.
 pub const MAX_MEMBERS: usize = 256;
 
+use zeroize::{Zeroize, Zeroizing};
+
 const DOMAIN: &[u8] = b"passman-sharing-v1";
 
 fn hkdf32(ikm: &[u8], salt: &[u8], info: &[u8]) -> [u8; 32] {
@@ -91,11 +93,11 @@ impl Identity {
             secret.len() == IDENTITY_SECRET_SIZE,
             "identity secret must be {IDENTITY_SECRET_SIZE} bytes"
         );
-        let seed = |label: &[u8]| hkdf32(secret, b"passman identity v1", label);
+        let seed = |label: &[u8]| Zeroizing::new(hkdf32(secret, b"passman identity v1", label));
         Ok(Self {
             ed25519: ed25519_dalek::SigningKey::from_bytes(&seed(b"ed25519")),
-            ml_dsa: ml_dsa::ExpandedSigningKey::from_seed(&Array(seed(b"ml-dsa-65"))),
-            x_wing: x_wing::DecapsulationKey::from(seed(b"x-wing")),
+            ml_dsa: ml_dsa::ExpandedSigningKey::from_seed(&Array(*seed(b"ml-dsa-65"))),
+            x_wing: x_wing::DecapsulationKey::from(*seed(b"x-wing")),
         })
     }
 
@@ -236,11 +238,12 @@ pub fn verify(bundle: &[u8], context: &str, msg: &[u8], signature: &[u8]) -> Res
 pub fn wrap_key(bundle: &[u8], key: &[u8], context: &[u8]) -> Result<Vec<u8>> {
     anyhow::ensure!(key.len() == 32, "key must be 32 bytes");
     let bundle = Bundle::parse(bundle)?;
-    let randomness = Array(random::<{ x_wing::ENCAPSULATION_RANDOMNESS_SIZE }>());
-    let (ct, shared) = bundle.x_wing.encapsulate_deterministic(&randomness);
-    let kek = hkdf32(&shared, b"passman wrap v1", context);
+    let randomness = Zeroizing::new(Array(random::<{ x_wing::ENCAPSULATION_RANDOMNESS_SIZE }>()));
+    let (ct, mut shared) = bundle.x_wing.encapsulate_deterministic(&randomness);
+    let kek = Zeroizing::new(hkdf32(&shared, b"passman wrap v1", context));
+    shared.zeroize();
     let nonce = random::<24>();
-    let sealed = XChaCha20Poly1305::new(&kek.into())
+    let sealed = XChaCha20Poly1305::new((&*kek).into())
         .encrypt(
             XNonce::from_slice(&nonce),
             Payload {
@@ -262,9 +265,10 @@ pub fn unwrap_key(secret: &[u8], wrapped: &[u8], context: &[u8]) -> Result<[u8; 
     let (ct, rest) = wrapped.split_at(X_WING_CIPHERTEXT_SIZE);
     let (nonce, sealed) = rest.split_at(24);
     let ct = x_wing::Ciphertext::try_from(ct).map_err(|_| anyhow::anyhow!("bad ciphertext"))?;
-    let shared = identity.x_wing.decapsulate(&ct);
-    let kek = hkdf32(&shared, b"passman wrap v1", context);
-    let key = XChaCha20Poly1305::new(&kek.into())
+    let mut shared = identity.x_wing.decapsulate(&ct);
+    let kek = Zeroizing::new(hkdf32(&shared, b"passman wrap v1", context));
+    shared.zeroize();
+    let key = XChaCha20Poly1305::new((&*kek).into())
         .decrypt(
             XNonce::from_slice(nonce),
             Payload {
@@ -273,7 +277,10 @@ pub fn unwrap_key(secret: &[u8], wrapped: &[u8], context: &[u8]) -> Result<[u8; 
             },
         )
         .map_err(|_| anyhow::anyhow!("the key was wrapped for another identity"))?;
-    key.try_into().map_err(|_| anyhow::anyhow!("bad key"))
+    Zeroizing::new(key)
+        .as_slice()
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("bad key"))
 }
 
 // ── Frames ───────────────────────────────────────────────────────────────────
@@ -647,7 +654,7 @@ fn verify_version_frames(
 ) -> Result<VersionBody> {
     let body: VersionBody = serde_json::from_slice(body_bytes)?;
     ensure_canonical(&body, body_bytes)?;
-    anyhow::ensure!(matches!(body.v,1|2), "unsupported version format");
+    anyhow::ensure!(matches!(body.v, 1 | 2), "unsupported version format");
     anyhow::ensure!(body.vault_id == record.vault_id, "version of another vault");
     anyhow::ensure!(body.epoch == record.seq, "version of another epoch");
     let author = record
