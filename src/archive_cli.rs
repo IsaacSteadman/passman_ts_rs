@@ -2,12 +2,14 @@
 //! supplied to a deployment process. Input is the compressed tar stream.
 use crate::routes::infrastructure::{Config, config};
 use anyhow::{Context, Result, ensure};
+use base64::engine::general_purpose::STANDARD;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use passman_crypto::{
     archive,
     sharing::{self, RecordBody, VersionBody, decode_frames},
 };
 use serde::Deserialize;
+use serde_json::Value;
 use std::{fs, io, path::Path};
 
 #[derive(Deserialize)]
@@ -109,8 +111,6 @@ pub fn run(args: &[String]) -> Result<()> {
 /// Offline only. The wrapper prompts on the terminal and provides a private
 /// temporary stdout file. Never pass the password as a command argument.
 pub fn recover(args: &[String]) -> Result<()> {
-    use base64::engine::general_purpose::STANDARD;
-    use serde_json::Value;
     use std::io::{Read, Seek};
     ensure!(
         args.len() == 2,
@@ -123,6 +123,37 @@ pub fn recover(args: &[String]) -> Result<()> {
         "oversize personal backup"
     );
     let wrapper: Value = serde_json::from_reader(io::BufReader::new(file))?;
+    let snapshot = unlock_snapshot(&wrapper, &auth)?;
+    let mut file = fs::File::open(&args[1])?;
+    let len = file.metadata()?.len();
+    for item in snapshot["shared"].as_array().context("no recovery vault")? {
+        let ring = &item["vault"]["infrastructure"]["keyring"];
+        let Some(signer) = ring["signer"].as_str() else {
+            continue;
+        };
+        let public = URL_SAFE_NO_PAD.decode(signer)?;
+        file.rewind()?;
+        if archive::verify(&mut file, len, &public).is_err() {
+            continue;
+        }
+        let mut keys = Vec::new();
+        for k in ring["secrets"]
+            .as_array()
+            .context("missing keyring")?
+            .iter()
+            .chain(ring.get("pending"))
+        {
+            let seed = URL_SAFE_NO_PAD.decode(k.as_str().context("missing key")?)?;
+            ensure!(seed.len() == 32, "invalid recovery key");
+            keys.extend(seed);
+        }
+        file.rewind()?;
+        return archive::open_into(file, len, &keys, &public, io::stdout().lock());
+    }
+    anyhow::bail!("no matching archive signature in this recovery copy")
+}
+
+fn unlock_snapshot(wrapper: &Value, auth: &[String; 2]) -> Result<Value> {
     ensure!(
         wrapper["format"] == "passman-backup" && wrapper["version"] == 1,
         "unsupported personal backup"
@@ -155,31 +186,33 @@ pub fn recover(args: &[String]) -> Result<()> {
         snapshot["kdf"] == wrapper["kdf"],
         "Invalid backup: mismatched KDF"
     );
-    let mut file = fs::File::open(&args[1])?;
-    let len = file.metadata()?.len();
-    for item in snapshot["shared"].as_array().context("no recovery vault")? {
-        let ring = &item["vault"]["infrastructure"]["keyring"];
-        let Some(signer) = ring["signer"].as_str() else {
-            continue;
-        };
-        let public = URL_SAFE_NO_PAD.decode(signer)?;
-        file.rewind()?;
-        if archive::verify(&mut file, len, &public).is_err() {
-            continue;
-        }
-        let mut keys = Vec::new();
-        for k in ring["secrets"]
-            .as_array()
-            .context("missing keyring")?
-            .iter()
-            .chain(ring.get("pending"))
-        {
-            let seed = URL_SAFE_NO_PAD.decode(k.as_str().context("missing key")?)?;
-            ensure!(seed.len() == 32, "invalid recovery key");
-            keys.extend(seed);
-        }
-        file.rewind()?;
-        return archive::open_into(file, len, &keys, &public, io::stdout().lock());
-    }
-    anyhow::bail!("no matching archive signature in this recovery copy")
+    Ok(snapshot)
+}
+
+#[test]
+fn recovery_copy_checks_both_kdf_ids() {
+    use serde_json::json;
+    let salt = [7; 64];
+    let auth = ["alice".to_string(), "pw".to_string()];
+    let key = passman_crypto::file_key("pw", &salt, 1).unwrap();
+    let copy = |outer, inner| {
+        let doc = json!({"format":"passman-snapshot","version":1,"mode":"password","kdf":inner});
+        let encrypted =
+            passman_crypto::xchacha20_encrypt(&key[..32], &serde_json::to_vec(&doc).unwrap())
+                .unwrap();
+        json!({"format":"passman-backup","version":1,"mode":"password","salt":STANDARD.encode(salt),"data":STANDARD.encode(encrypted),"kdf":outer})
+    };
+    assert_eq!(unlock_snapshot(&copy(1, 1), &auth).unwrap()["kdf"], 1);
+    assert!(
+        unlock_snapshot(&copy(1, 2), &auth)
+            .unwrap_err()
+            .to_string()
+            .contains("mismatched KDF")
+    );
+    assert!(
+        unlock_snapshot(&copy(2, 2), &auth)
+            .unwrap_err()
+            .to_string()
+            .contains("newer version")
+    );
 }

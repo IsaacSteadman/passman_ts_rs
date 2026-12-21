@@ -680,6 +680,61 @@ mod known_answer {
     use super::*;
 
     #[test]
+    fn suite_domains_and_file_vector() {
+        assert!(derive_account_keys("alice", "pw", 2).is_err());
+        assert!(file_key("pw", &[7; 64], 0).is_err());
+        assert!(file_key("pw", &[7; 64], 2).is_err());
+        let a = derive_account_keys("alice", "pw", 1).unwrap();
+        let b = account_keys_for_suite("alice", "pw", 2).unwrap();
+        assert_ne!(a.auth_key, b.auth_key);
+        assert_ne!(a.encryption_key, b.encryption_key);
+        assert_ne!(account_salt("alice", 1), account_salt("alice", 2));
+        let file = file_key("pw", &account_salt("alice", 1), 1).unwrap();
+        assert_ne!(*file, a.encryption_key);
+        let key = derive_key("test password", &[7; 64], 1.0).unwrap();
+        assert_eq!(
+            key.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            concat!(
+                "0a9777ff258cc62a4c9308cc219f45c2e4305c3d53ed8d92750cbd8aad49040d",
+                "28ef0788917c431be2a8282ae768ddb85a6b5ea73d47629d4ea64c927cbee325"
+            )
+        );
+    }
+
+    #[test]
+    fn authenticated_blob_header() {
+        let key = [7; 32];
+        let mut blob = encrypt_blob(&key, b"vault").unwrap();
+        assert_eq!(&blob[..5], b"PMBL\x01");
+        assert_eq!(decrypt_blob(&key, &blob).unwrap(), b"vault");
+        assert!(decrypt_blob(&[8; 32], &blob).is_err());
+        assert!(decrypt_blob(&key, &blob[5..]).is_err());
+        // A valid tag made with another header cannot be transplanted.
+        let cipher = XChaCha20Poly1305::new((&key).into());
+        let ct = cipher
+            .encrypt(
+                XNonce::from_slice(&blob[5..29]),
+                Payload {
+                    msg: b"vault",
+                    aad: b"PMBL\x02",
+                },
+            )
+            .unwrap();
+        blob[29..].copy_from_slice(&ct);
+        assert!(decrypt_blob(&key, &blob).is_err());
+        blob[4] = 2;
+        assert_eq!(
+            decrypt_blob(&key, &blob).unwrap_err().to_string(),
+            BLOB_UPDATE
+        );
+        blob[0] ^= 1;
+        assert_eq!(
+            decrypt_blob(&key, &blob).unwrap_err().to_string(),
+            BLOB_DAMAGED
+        );
+    }
+
+    #[test]
     fn account_keys_known_answer() {
         let bytes = account_keys("alice", "test password", 1.0).unwrap();
         assert_eq!(

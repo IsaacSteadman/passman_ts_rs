@@ -167,6 +167,7 @@ test.describe("passkeys", () => {
     expect(passkeyAlgorithm([-7, ML_DSA_65])).toBe(-7);
     expect(passkeyAlgorithm([ML_DSA_44])).toBe(ML_DSA_44);
     expect(passkeyAlgorithm([])).toBe(-7);
+    expect(() => passkeyAlgorithm([999])).toThrow(/supported passkey/);
   });
 
   test("signs in, also after the vault was saved and read back", async () => {

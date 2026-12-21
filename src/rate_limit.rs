@@ -238,6 +238,15 @@ impl RateLimiter {
         (self.config.failures_to_ban.max(self.config.bad_ip_failures) as usize).max(1) * 2
     }
 
+    #[cfg(test)]
+    pub fn failure_counts(&self) -> (usize, usize) {
+        let state = self.lock();
+        (
+            state.ips.values().map(|s| s.failures.len()).sum(),
+            state.accounts.values().map(|s| s.failures.len()).sum(),
+        )
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         // the state stays consistent even if a holder panicked
         self.state.lock().unwrap_or_else(|e| e.into_inner())

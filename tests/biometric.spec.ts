@@ -184,7 +184,11 @@ test.describe("Biometric unlock", () => {
     await addAuthenticator(page);
     await setUp(page, username);
     const [record] = await storedUnlockKeys(page);
-    expect(record).toEqual({ deviceKeyExtractable: false, wrapped: true });
+    expect(record).toEqual({
+      suite: 1,
+      deviceKeyExtractable: false,
+      wrapped: true,
+    });
   });
 
   test("turning it off removes it from the lock screen", async ({ page }) => {
@@ -204,7 +208,9 @@ test.describe("Biometric unlock", () => {
 /** A summary of each biometric unlock record stored on the device. */
 async function storedUnlockKeys(
   page: Page,
-): Promise<{ deviceKeyExtractable: boolean; wrapped: boolean }[]> {
+): Promise<
+  { suite: number; deviceKeyExtractable: boolean; wrapped: boolean }[]
+> {
   return page.evaluate(
     () =>
       new Promise((resolve, reject) => {
@@ -220,10 +226,12 @@ async function storedUnlockKeys(
             resolve(
               (
                 request.result as {
+                  suite: number;
                   deviceKey: CryptoKey;
                   wrapped: unknown;
                 }[]
               ).map((record) => ({
+                suite: record.suite,
                 deviceKeyExtractable: record.deviceKey.extractable,
                 wrapped: record.wrapped != null,
               })),

@@ -334,6 +334,19 @@ mod tests {
         let password = "hunter2";
         let auth_key = derive_client_auth_key(username, password);
 
+        let unsupported = with_credentials(test::TestRequest::post(), &auth_key)
+            .uri("/pass-table?username=alice")
+            .insert_header(("Passman-Kdf", "2"))
+            .insert_header(("Content-Length", "64"))
+            .set_payload(vec![0; 64])
+            .to_request();
+        assert_eq!(
+            test::call_service(&app, unsupported)
+                .await
+                .status()
+                .as_u16(),
+            400
+        );
         // --- Register ---
         // The body is a minimal dummy blob; the server stores it verbatim.
         let dummy_body = vec![0xffu8; 64];
@@ -1630,6 +1643,29 @@ mod tests {
             .set_payload(vec![0u8; 64])
             .to_request();
         assert_eq!(test::call_service(&app, req).await.status().as_u16(), 201);
+        let mut file = tokio::fs::File::open(state.server_data_dir.join("judy"))
+            .await
+            .unwrap();
+        let header = routes::base::UserDataHeader::from_reader(&mut file)
+            .await
+            .unwrap();
+        assert_eq!(header.suite, 1);
+        let counts = state.rate_limiter.failure_counts();
+        for suite in [None, Some("2")] {
+            let mut req = test::TestRequest::get()
+                .uri("/pass-table?username=judy")
+                .peer_addr("10.0.1.10:1234".parse().unwrap())
+                .insert_header((routes::base::SERVER_PASS_HEADER, "testpass"))
+                .insert_header((routes::base::AUTH_KEY_HEADER, "malformed"));
+            if let Some(id) = suite {
+                req = req.insert_header(("Passman-Kdf", id));
+            }
+            let resp = test::call_service(&app, req.to_request()).await;
+            assert_eq!(resp.status().as_u16(), 409);
+            let body: serde_json::Value = test::read_body_json(resp).await;
+            assert_eq!(body, serde_json::json!({"type":"kdf-mismatch","suite":1}));
+            assert_eq!(state.rate_limiter.failure_counts(), counts);
+        }
         // judy logs in from 10.0.0.1
         let resp = test::call_service(&app, get(&right, "10.0.0.1")).await;
         assert_eq!(resp.status().as_u16(), 200);

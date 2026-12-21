@@ -372,6 +372,43 @@ test("shared content and device drafts obey the same gates as personal saves", a
   );
   if (source.kind !== "backup") throw new Error("Expected a backup");
   expect(source.unlock(password).vault).toEqual({ ...account, format: 1 });
+  const outer = JSON.parse(backup) as {
+    salt: string;
+    data: string;
+    kdf: number;
+  };
+  const readBackup = (value: unknown) =>
+    transfer.readImportFile(new File([JSON.stringify(value)], "copy.passman"));
+  expect(outer.kdf).toBe(1);
+  await expect(readBackup({ ...outer, kdf: 2 })).rejects.toMatchObject({
+    kind: "update",
+    message: expect.stringContaining("newer version of Passman"),
+  });
+  const salt = Buffer.from(outer.salt, "base64");
+  for (const suite of [2, 1.5, 4294967297]) {
+    expect(() => wasm.account_keys("alice", "pw", suite)).toThrow();
+    expect(() => wasm.derive_key("pw", salt, suite)).toThrow();
+  }
+  const key = glue.deriveKey(password, salt, outer.kdf);
+  const original = Buffer.from(outer.data, "base64");
+  const inner = JSON.parse(
+    new TextDecoder().decode(glue.decryptBlob(key, original)),
+  ) as Record<string, unknown>;
+  expect(inner.kdf).toBe(1);
+  const altered = glue.encryptBlob(
+    key,
+    Buffer.from(JSON.stringify({ ...inner, kdf: 2 })),
+  );
+  const mismatch = await readBackup({
+    ...outer,
+    data: Buffer.from(altered).toString("base64"),
+  });
+  if (mismatch.kind !== "backup") throw new Error("Expected backup");
+  expect(() => mismatch.unlock(password)).toThrow(/Invalid backup/);
+  original[4] = 2;
+  expect(() => glue.decryptBlob(key, original)).toThrow(/Update Passman/);
+  original[0] ^= 1;
+  expect(() => glue.decryptBlob(key, original)).toThrow(/damaged/);
   const plain = await transfer.readImportFile(
     new File([transfer.exportTables(account.tables)], "tables.json"),
   );
@@ -631,3 +668,72 @@ test("server error classification tolerates additional response fields", async (
     expect(() => checkVault(value)).toThrow(expect.objectContaining({ kind }));
   }
 });
+
+import { chooseSuite, weaker } from "../frontend/kdf";
+test("suite selection honors pins, the minimum and the last request", () => {
+  const supported = new Set([1, 2]);
+  const select = (reported: unknown, pinned = 0, minimum = 1, sent?: number) =>
+    chooseSuite({ reported, pinned, minimum, sent, supported });
+  expect(select(1)).toBe(1);
+  expect(select(1, 0, 1, 2)).toBe(1);
+  expect(select(2, 1, 2, 1)).toBe(2);
+  expect(select(2, 2)).toBe(2);
+  expect(() => select(1, 2)).toThrow(weaker);
+  expect(() => select(1, 0, 2)).toThrow(weaker);
+  expect(() => select(3)).toThrow(/Update Passman/);
+  for (const id of [1, 2, "1", null, 1.5])
+    expect(() => select(id, 0, 1, Number(id))).toThrow(/Verification failed/);
+});
+
+for (const reported of [1, 99]) {
+  test(`KDF mismatch ${reported} never sends a second auth key`, async ({
+    page,
+  }) => {
+    await page.goto("/?server_pass=test");
+    await page.waitForLoadState("networkidle");
+    let sent = 0;
+    await page.route("**/pass-table?**", async (route) => {
+      if (route.request().headers()["passman-auth-key"]) sent++;
+      if (reported === 1) {
+        // A different tab upgraded the pin while this login was in flight.
+        await page.evaluate(
+          () =>
+            new Promise<void>((resolve, reject) => {
+              const open = indexedDB.open("passman");
+              open.onsuccess = () => {
+                const tx = open.result.transaction("accounts", "readwrite");
+                tx.objectStore("accounts").put({
+                  format: 1,
+                  id: JSON.stringify(["", "abcd"]),
+                  username: "abcd",
+                  serverNs: null,
+                  serverPass: "test",
+                  suite: 2,
+                  lastUsed: Date.now(),
+                });
+                tx.oncomplete = () => resolve();
+                tx.onabort = () => reject(tx.error);
+              };
+            }),
+        );
+      }
+      await route.fulfill({
+        status: 409,
+        json: { type: "kdf-mismatch", suite: reported },
+      });
+    });
+    await page.fill("#login-username", "abcd");
+    await page.fill("#login-password", "1234");
+    await page.click("#login input[name=submit]");
+    await expect(page.locator("#error-panel")).toContainText(
+      reported === 1 ? weaker : "Update Passman",
+    );
+    expect(sent).toBe(1);
+    if (reported === 1) {
+      await page.fill("#login-password", "1234");
+      await page.click("#login input[name=submit]");
+      await expect(page.locator("#error-panel")).toContainText(weaker);
+      expect(sent).toBe(1);
+    }
+  });
+}
