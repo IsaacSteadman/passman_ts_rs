@@ -1,8 +1,8 @@
+import { Failure, messages } from "../../frontend/failure";
 import {
   classifyVault,
   forWrite,
   readOnlyMessage,
-  VaultFormatError,
 } from "../../frontend/vaultFormat";
 // The Android app's autofill screen. When the user picks Passman in a login
 // form of another app or a browser, Android opens this (AutofillActivity) to
@@ -599,9 +599,8 @@ async function saveOwnVault(
       try {
         latestData = decodeVault(key, latest.blob);
       } catch (e) {
-        if (e instanceof VaultFormatError)
-          return { ok: false, message: e.message };
-        return PASSWORD_CHANGED;
+        if (e instanceof Failure) return { ok: false, message: e.message };
+        return { ok: false, message: messages.invalid };
       }
       try {
         checkNotOlder(latestData, result.synced.data);

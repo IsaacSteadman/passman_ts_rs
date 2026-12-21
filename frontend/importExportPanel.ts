@@ -182,7 +182,10 @@ export function initImportExportPanel(
       await nextFrame(); // show the status: deriving the key takes a moment
       if (getVault() !== vault || !backupPass.value) return;
       if (accountMode && !verifyMaster(backupPass.value))
-        throw new ImportError("Incorrect current master password.");
+        throw new ImportError(
+          "Incorrect current master password.",
+          "credentials",
+        );
       download(
         `passman-${partial ? "selection" : "backup"}-${today()}.passman`,
         encryptBackup(

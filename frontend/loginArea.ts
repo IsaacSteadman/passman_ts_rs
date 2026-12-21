@@ -1,4 +1,5 @@
-import { checkVault, forWrite, VaultFormatError } from "./vaultFormat";
+import { Failure, messages, describeError, type FailureKind } from "./failure";
+import { checkVault, forWrite } from "./vaultFormat";
 import {
   accountId,
   getAccount,
@@ -51,12 +52,15 @@ export function decodeVault(
   blob: Uint8Array,
 ): VaultRoot {
   const plaintext = decryptBlob(encryptionKey, blob);
-  const parsed = JSON.parse(
-    new TextDecoder().decode(plaintext),
-  ) as Partial<VaultRoot> | null;
+  let parsed: Partial<VaultRoot> | null;
+  try {
+    parsed = JSON.parse(new TextDecoder().decode(plaintext));
+  } catch {
+    throw new Failure("damaged");
+  }
   checkVault(parsed);
   if (!Array.isArray(parsed?.tables) || !Array.isArray(parsed.history))
-    throw new Error("Unsupported or damaged vault.");
+    throw new Failure("damaged");
   return parsed as VaultRoot;
 }
 
@@ -71,9 +75,10 @@ export async function deriveUserKeys(
 
 /** The server sent an older version of the vault than one this device has
  *  seen: it wasn't used. */
-export class RollbackError extends Error {
+export class RollbackError extends Failure {
   constructor() {
     super(
+      "invalid",
       "the server sent an older version of the vault than this device has seen, so it wasn't used. This could mean the server was tampered with",
     );
   }
@@ -121,21 +126,7 @@ export function credentialHeaders(
   };
 }
 
-/** The text of an error response, and its "type" field if it is JSON. */
-export async function describeError(
-  response: Response,
-): Promise<{ message: string; type: string | null }> {
-  const text = await response.text();
-  let type: string | null = null;
-  try {
-    const body: unknown = JSON.parse(text);
-    if (body != null && typeof body === "object" && "type" in body)
-      type = String(body.type);
-  } catch {
-    // not JSON
-  }
-  return { message: `(${response.status}): ${text}`, type };
-}
+export { describeError };
 
 export type Download =
   | {
@@ -149,7 +140,8 @@ export type Download =
       /** "offline": the server couldn't be reached; "credentials": the server
        *  rejected the auth key (wrong password, or changed in another
        *  session). */
-      reason: "offline" | "credentials" | "error";
+      reason: FailureKind;
+      type?: string | null;
       message: string;
     };
 
@@ -169,12 +161,8 @@ export async function downloadVault(
       cache: "no-store",
     });
     if (!response.ok) {
-      const { message, type } = await describeError(response);
-      return {
-        ok: false,
-        reason: type === "E_AUTH" ? "credentials" : "error",
-        message,
-      };
+      const { message, type, kind } = await describeError(response);
+      return { ok: false, reason: kind, type, message };
     }
     return {
       ok: true,
@@ -184,7 +172,7 @@ export async function downloadVault(
     };
   } catch (e) {
     // fetch rejects only when no response arrived
-    return { ok: false, reason: "offline", message: `Network error: ${e}` };
+    return { ok: false, reason: "offline", message: messages.offline };
   }
 }
 
@@ -267,7 +255,7 @@ export async function unlockWithKeys(
         keysChanged: false,
       };
     } catch (e) {
-      if (e instanceof VaultFormatError) return e.message;
+      if (e instanceof Failure) return e.message;
       // a wrong password, or the password was changed in another session:
       // only the server can tell which
     }
@@ -282,7 +270,8 @@ export async function unlockWithKeys(
   if (!download.ok) {
     if (cached && download.reason === "offline")
       return "Wrong password. (If it was changed on another device, connect to the internet to unlock with the new one.)";
-    if (download.reason === "credentials") return "Wrong username or password.";
+    if (download.reason === "credentials" || download.reason === "update")
+      return download.message;
     return `Login failed ${download.message}`;
   }
   if (cached?.pendingBlob)
@@ -294,7 +283,7 @@ export async function unlockWithKeys(
   try {
     data = decodeVault(encryptionKey, download.blob);
   } catch (e) {
-    return `Decryption or parse failed: ${e}`;
+    return e instanceof Failure ? e.message : messages.invalid;
   }
   return {
     ...result,

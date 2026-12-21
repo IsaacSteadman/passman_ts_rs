@@ -1,3 +1,4 @@
+import { Failure, type FailureKind } from "./failure";
 import { checkVault, forWrite } from "./vaultFormat";
 import { boot_check_policy, boot_signing_public } from "passman_crypto";
 import { identityBundle } from "./sharingCrypto";
@@ -223,7 +224,11 @@ export function sealSnapshot(
   return file;
 }
 
-export class ImportError extends Error {}
+export class ImportError extends Failure {
+  constructor(message: string, kind: FailureKind = "damaged") {
+    super(kind, message);
+  }
+}
 
 /** A file read for importing: tables ready to add, or a backup that needs
  *  its password first. */
@@ -259,17 +264,16 @@ function fromJson(parsed: unknown): ImportSource {
   if (!isRecord(parsed))
     throw new ImportError("This isn't a Passman export or backup.");
   if (parsed.format === BACKUP_FORMAT) {
-    if (
-      parsed.version !== 1 ||
-      typeof parsed.salt !== "string" ||
-      typeof parsed.data !== "string"
-    )
-      throw new ImportError(
-        "This backup was made by a newer version of Passman, or is damaged.",
-      );
+    if (parsed.version !== 1)
+      throw new ImportError("Update Passman to open this backup.", "update");
+    if (typeof parsed.salt !== "string" || typeof parsed.data !== "string")
+      throw new ImportError("This backup is damaged.");
     const mode = parsed.mode;
     if (mode !== "password" && mode !== "account")
-      throw new ImportError("Unknown backup unlock mode.");
+      throw new ImportError(
+        "Update Passman to use this backup unlock mode.",
+        "update",
+      );
     const salt = fromBase64(parsed.salt);
     const data = fromBase64(parsed.data);
     if (salt.byteLength !== SALT_LEN)
@@ -288,15 +292,24 @@ function fromJson(parsed: unknown): ImportSource {
               mode === "account"
                 ? "Wrong username or master password, or a damaged backup."
                 : "Wrong backup password, or a damaged backup.",
+              "credentials",
             );
           }
-          const doc = JSON.parse(new TextDecoder().decode(plaintext));
+          let doc;
+          try {
+            doc = JSON.parse(new TextDecoder().decode(plaintext));
+          } catch {
+            throw new ImportError("This backup is damaged.");
+          }
           if (
             doc?.format !== "passman-snapshot" ||
             doc.version !== 1 ||
             doc.mode !== parsed.mode
           )
-            throw new ImportError("Unsupported backup format or version.");
+            throw new ImportError(
+              "Update Passman to open this backup format.",
+              "update",
+            );
           const snapshot = doc as Snapshot;
           checkSnapshot(snapshot.vault);
           if (snapshot.shared !== undefined) {
@@ -324,10 +337,10 @@ function fromJson(parsed: unknown): ImportSource {
     };
   }
   if (parsed.format === EXPORT_FORMAT) {
-    if (parsed.version !== 1 || !Array.isArray(parsed.tables))
-      throw new ImportError(
-        "This export was made by a newer version of Passman, or is damaged.",
-      );
+    if (parsed.version !== 1)
+      throw new ImportError("Update Passman to open this export.", "update");
+    if (!Array.isArray(parsed.tables))
+      throw new ImportError("This export is damaged.");
     return {
       kind: "tables",
       tables: parsed.tables.map(parseTable),

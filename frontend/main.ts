@@ -1,3 +1,4 @@
+import { describeError, messages } from "./failure";
 import { currentFormat } from "./vaultFormat";
 import { passwordProblem } from "./passwordStrength";
 import { initOfflineBackup } from "./offlineBackup";
@@ -305,18 +306,12 @@ document.addEventListener("DOMContentLoaded", async () => {
         body: blob,
       });
     } catch (e) {
-      errorPanel.textContent = `Network error: ${e}`;
+      errorPanel.textContent = messages.offline;
       return;
     }
 
     if (!response.ok) {
-      let body: unknown;
-      try {
-        body = await response.json();
-      } catch {
-        body = await response.text();
-      }
-      errorPanel.textContent = `Registration failed (${response.status}): ${JSON.stringify(body)}`;
+      errorPanel.textContent = (await describeError(response)).message;
       return;
     }
 

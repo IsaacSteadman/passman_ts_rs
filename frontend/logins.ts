@@ -1,3 +1,4 @@
+import { Failure } from "./failure";
 import { checkVault } from "./vaultFormat";
 import { classifyTable } from "./tableFormat";
 // Logins in a vault's tables, as the browser extensions and the Android app's
@@ -293,7 +294,7 @@ class VaultEdit {
   table(tableId: string): PassTableData {
     const found = this.vault.tables.find((t) => t.id === tableId);
     if (found && classifyTable(found) !== "writable")
-      throw new Error("Read-only table. Update Passman.");
+      throw new Failure("update", "Read-only table. Update Passman.");
     if (found) return found;
     const table: PassTableData = {
       id: crypto.randomUUID(),

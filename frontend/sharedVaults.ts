@@ -96,7 +96,6 @@ function checkbox(label: string, checked: boolean): HTMLLabelElement {
 }
 
 function errorMessage(e: unknown): string {
-  if (e instanceof OfflineError) return "can't reach the server";
   return e instanceof Error ? e.message : String(e);
 }
 

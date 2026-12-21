@@ -1,3 +1,4 @@
+import { Failure } from "./failure";
 import { classifyTable, knownPasswordType } from "./tableFormat";
 import { type VaultFormat } from "./vaultFormat";
 import {
@@ -209,7 +210,7 @@ export function getDefaultCellValue(type: PassTableColumn["type"]): CellValue {
   if (type === "textarea") return "";
   if (type === "link") return { url: "" };
   if (type === "password") return { type: "password", value: "" };
-  throw new Error("Update Passman to edit this column.");
+  throw new Failure("update", "Update Passman to edit this column.");
 }
 
 /** Write a CellValue into the correctly-typed data array at rowIdx. */
@@ -228,9 +229,9 @@ export function setCellValue(
   else if (col.type === "password") {
     const current = col.data[rowIdx];
     if (current && !knownPasswordType(current.type))
-      throw new Error("Read-only cell. Update Passman.");
+      throw new Failure("update", "Read-only cell. Update Passman.");
     col.data[rowIdx] = { ...current, ...(value as PasswordCellData) };
-  } else throw new Error("Update Passman to edit this column.");
+  } else throw new Failure("update", "Update Passman to edit this column.");
 }
 
 /** Splice a CellValue into the correctly-typed data array at rowIdx. */
@@ -244,7 +245,7 @@ export function spliceCellValue(
     col.data.splice(rowIdx, 0, value as LinkCellData);
   else if (col.type === "password")
     col.data.splice(rowIdx, 0, value as PasswordCellData);
-  else throw new Error("Update Passman to edit this column.");
+  else throw new Failure("update", "Update Passman to edit this column.");
 }
 
 /** Deep equality check for CellValue (string | LinkCellData | PasswordCellData). */

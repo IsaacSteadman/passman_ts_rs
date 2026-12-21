@@ -1,3 +1,4 @@
+import { Failure, messages } from "../frontend/failure";
 import {
   classifyVault,
   readOnlyMessage,
@@ -189,7 +190,7 @@ async function refresh(): Promise<void> {
   );
   if (session !== current) return;
   if (!download.ok) {
-    if (download.reason === "credentials")
+    if (download.type === "E_AUTH")
       await lock(
         "The password was changed in another session. Unlock with the new one.",
       );
@@ -205,7 +206,8 @@ async function refresh(): Promise<void> {
       checkNotOlder(latest, vault);
     } catch (e) {
       if (e instanceof VaultFormatError) return lock(e.message);
-      if (!(e instanceof RollbackError)) throw e;
+      if (!(e instanceof RollbackError))
+        return lock(e instanceof Failure ? e.message : messages.invalid);
       setStatus(`⚠ Not updated: ${e.message}.`);
       return;
     }
@@ -713,7 +715,7 @@ async function saveVault(change: (data: VaultRoot) => string): Promise<string> {
       } catch (e) {
         if (e instanceof VaultFormatError) return e.message;
         if (e instanceof RollbackError) return `Not saved: ${e.message}.`;
-        throw e;
+        return e instanceof Failure ? e.message : messages.invalid;
       }
       vault = decoded;
       filterShared(current);

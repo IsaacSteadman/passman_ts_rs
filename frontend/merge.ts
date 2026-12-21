@@ -1,3 +1,4 @@
+import { Failure } from "./failure";
 import type { SharedContent } from "./sharingCrypto";
 import { classifyTable } from "./tableFormat";
 // Three-way merge of a vault, used when a save is refused because another
@@ -116,7 +117,7 @@ function defaultCell(type: PassTableColumn["type"]): CellValue {
   if (type === "textarea") return "";
   if (type === "link") return { url: "" };
   if (type === "password") return { type: "password", value: "" };
-  throw new Error("Update Passman to merge this column.");
+  throw new Failure("update", "Update Passman to merge this column.");
 }
 
 function makeColumn(
@@ -129,7 +130,7 @@ function makeColumn(
   if (type === "link") return { id, label, type, data: data as LinkCellData[] };
   if (type === "password")
     return { id, label, type, data: data as PasswordCellData[] };
-  throw new Error("Update Passman to merge this column.");
+  throw new Failure("update", "Update Passman to merge this column.");
 }
 
 /** Index of a table's rows and columns by id. */

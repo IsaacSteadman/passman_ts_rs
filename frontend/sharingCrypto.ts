@@ -1,3 +1,4 @@
+import { Failure } from "./failure";
 import { type VaultFormat, checkVault, forWrite } from "./vaultFormat";
 // Shared vault cryptography for the browser: typed wrappers around the
 // checks and signatures in passman_crypto/src/sharing.rs (which the server
@@ -407,7 +408,7 @@ export function decryptVersion(
   const [body, , tables, history] = decodeFrames(wire, 4);
   const header = JSON.parse(decoder.decode(body)) as VersionBody;
   if (header.v !== 1 && header.v !== 2)
-    throw new Error("Update Passman to open this shared vault.");
+    throw new Failure("update", "Update Passman to open this shared vault.");
   const [service, encrypted] =
     header.v === 2 ? decodeFrames(tables, 2) : [null, tables];
   const tablesJson = decoder.decode(decryptBlob(keys.tables, encrypted));

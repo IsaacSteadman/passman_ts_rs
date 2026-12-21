@@ -1,3 +1,4 @@
+import { Failure, messages } from "./failure";
 import { classifyTable } from "./tableFormat";
 import { classifyVault, forWrite, readOnlyMessage } from "./vaultFormat";
 import { passwordProblem } from "./passwordStrength";
@@ -218,7 +219,7 @@ export function initContentArea(
     );
     if (!download.ok) {
       if (download.reason === "offline") return offlineMessage();
-      if (download.reason === "credentials") {
+      if (download.type === "E_AUTH") {
         showPasswordChanged();
         return "Saving paused: the password was changed";
       }
@@ -238,7 +239,7 @@ export function initContentArea(
       };
     } catch (e) {
       if (e instanceof RollbackError) return `Not updated: ${e.message}`;
-      return `Refresh error: ${e}`;
+      return e instanceof Failure ? e.message : messages.invalid;
     }
   }
 
@@ -523,8 +524,8 @@ export function initContentArea(
       keys.authKeyB64,
     );
     if (!download.ok) {
-      if (download.reason === "credentials") return "Wrong password.";
-      if (download.reason === "offline") return "Can't reach the server.";
+      if (download.type === "E_AUTH") return messages.credentials;
+      if (download.reason === "offline") return messages.offline;
       return `Failed ${download.message}`;
     }
     let data: VaultRoot;
@@ -533,7 +534,7 @@ export function initContentArea(
       checkNotOlder(data, baseData);
     } catch (e) {
       if (e instanceof RollbackError) return `Not used: ${e.message}.`;
-      return `Decryption failed: ${e}`;
+      return e instanceof Failure ? e.message : messages.invalid;
     }
     await enqueue(async () => {
       currentAuthKeyB64 = keys.authKeyB64;
@@ -583,7 +584,7 @@ export function initContentArea(
     );
     if (!download.ok) {
       if (download.reason === "offline") return null;
-      if (download.reason === "credentials") {
+      if (download.type === "E_AUTH") {
         showPasswordChanged();
         return null;
       }

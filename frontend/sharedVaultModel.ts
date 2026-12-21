@@ -1,4 +1,10 @@
 import {
+  Failure,
+  ServerError,
+  describeError as serverError,
+  messages,
+} from "./failure";
+import {
   currentFormat,
   classifyVault,
   checkVault,
@@ -37,26 +43,21 @@ export interface SharingEnv {
 }
 
 /** The server couldn't be reached. */
-export class OfflineError extends Error {
+export class OfflineError extends Failure {
   constructor() {
-    super("can't reach the server");
+    super("offline");
   }
 }
 
-/** The server refused a request. */
-export class ServerError extends Error {
-  constructor(
-    message: string,
-    readonly status: number,
-    readonly type: string | null,
-  ) {
-    super(message);
-  }
-}
+export { ServerError };
 
 /** Something downloaded failed its checks, so it isn't used: the server (or
  *  whoever controls it) changed or forged it. */
-export class TamperError extends Error {}
+export class TamperError extends Failure {
+  constructor(detail: string) {
+    super("invalid", messages.invalid + " " + detail);
+  }
+}
 class RecordGap extends TamperError {}
 
 /** A shared vault as listed by the server. */
@@ -100,24 +101,6 @@ export function formatSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
-}
-
-async function serverError(response: Response): Promise<ServerError> {
-  const text = await response.text();
-  try {
-    const body = JSON.parse(text) as {
-      type?: string;
-      message?: string;
-      policy_message?: string;
-    };
-    return new ServerError(
-      body.policy_message ?? body.message ?? text,
-      response.status,
-      body.type ?? null,
-    );
-  } catch {
-    return new ServerError(text, response.status, null);
-  }
 }
 
 /** Requests to the sharing routes as the unlocked user, and the identity

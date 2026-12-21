@@ -1,3 +1,4 @@
+import { Failure } from "./failure";
 export const currentFormat = { format: 1, readVersion: 1, writeVersion: 1 };
 export type VaultFormat = typeof currentFormat;
 export const readOnlyMessage =
@@ -17,12 +18,16 @@ export function classifyVault(value: unknown) {
   return writeVersion > currentFormat.format ? "read-only" : "writable";
 }
 
-export class VaultFormatError extends Error {}
+export class VaultFormatError extends Failure {
+  constructor(message: string, kind: "update" | "damaged" = "update") {
+    super(kind, message);
+  }
+}
 
 export function checkVault(value: unknown, writing = false): void {
   switch (classifyVault(value)) {
     case "invalid":
-      throw new VaultFormatError("Invalid vault version.");
+      throw new VaultFormatError("Invalid vault version.", "damaged");
     case "update":
       throw new VaultFormatError("Update Passman to open this vault.");
     case "read-only":
