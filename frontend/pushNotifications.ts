@@ -5,7 +5,11 @@
 // pushKeys.ts). Only where the browser supports Web Push with a service
 // worker: not in the Android app's WebView.
 
-import { push_decapsulate, push_public_key, push_secret_generate } from "passman_crypto";
+import {
+  push_decapsulate,
+  push_public_key,
+  push_secret_generate,
+} from "passman_crypto";
 import { ApiError, accountRequest } from "./accountApi";
 import type { Session } from "./contentArea";
 import { fromBase64Url, toBase64Url } from "./passman_crypto_glue";
@@ -92,6 +96,8 @@ function deviceLabel(): string {
 export async function enableOnThisDevice(session: Session): Promise<string> {
   if (!pushSupported())
     throw new Error("This browser can't receive push notifications.");
+  // Check storage before replacing the server subscription.
+  const previous = await thisDeviceIds(session.username);
   const vapid = await serverKey();
   if (vapid == null)
     throw new Error("This server doesn't send push notifications.");
@@ -142,9 +148,8 @@ export async function enableOnThisDevice(session: Session): Promise<string> {
   );
   raw.fill(0);
   // an earlier subscription of this account here is replaced on the server
-  for (const old of await thisDeviceIds(session.username))
-    await deletePushKey(old);
   await putPushKey({ id, username: session.username, key });
+  for (const old of previous) if (old !== id) await deletePushKey(old);
   return id;
 }
 

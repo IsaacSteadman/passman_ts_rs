@@ -29,7 +29,7 @@ class UnlockKeyException(message: String, val kind: String) : Exception(message)
  * account's password would derive.
  */
 object UnlockKeys {
-    private const val PREFIX = "passman-unlock-"
+    private const val PREFIX = "passman-unlock-v1-"
     private const val KEYSTORE = "AndroidKeyStore"
     private const val TRANSFORMATION = "AES/GCM/NoPadding"
 

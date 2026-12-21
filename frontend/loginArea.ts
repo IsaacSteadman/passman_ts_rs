@@ -1,7 +1,9 @@
+import { checkRecord } from "./deviceFormat";
 import { Failure, messages, describeError, type FailureKind } from "./failure";
 import { checkVault, forWrite } from "./vaultFormat";
 import {
   accountId,
+  deviceStorageAvailable,
   getAccount,
   getVault,
   type CachedVault,
@@ -38,6 +40,8 @@ export interface LoginResult {
   pending: VaultRoot | null;
   /** Whether the account is (or is to be) remembered on this device. */
   remember: boolean;
+  /** Leave a newer database or cache untouched, even on a manual save. */
+  onlineOnly?: boolean;
   /** Whether `synced` was read from this device's cache rather than
    *  downloaded just now, so a newer version may be on the server. */
   fromCache: boolean;
@@ -181,6 +185,7 @@ function decodeCached(
   encryptionKey: Uint8Array,
   cached: CachedVault,
 ): { synced: SyncedVault; pending: VaultRoot | null } {
+  checkRecord(cached);
   checkVault(cached, true);
   const data = decodeVault(encryptionKey, cached.syncedBlob);
   const pending =
@@ -238,8 +243,14 @@ export async function unlockWithKeys(
 ): Promise<LoginResult | string> {
   const { authKeyB64, encryptionKey } = keys;
   const id = accountId(username, serverNs);
-  const account = await getAccount(id);
-  const cached = account && (await getVault(id));
+  let account, cached;
+  try {
+    account = await getAccount(id);
+    cached = account && (await getVault(id));
+  } catch (e) {
+    return e instanceof Failure ? e.message : String(e);
+  }
+  let onlineOnly = !deviceStorageAvailable();
   // the server password isn't asked for again when unlocking a remembered
   // account
   serverPass ||= account?.serverPass ?? "";
@@ -255,7 +266,11 @@ export async function unlockWithKeys(
         keysChanged: false,
       };
     } catch (e) {
-      if (e instanceof Failure) return e.message;
+      if (e instanceof Failure) {
+        if (cached.pendingBlob !== null) return e.message;
+        onlineOnly = true;
+        cached = undefined;
+      }
       // a wrong password, or the password was changed in another session:
       // only the server can tell which
     }
@@ -294,7 +309,8 @@ export async function unlockWithKeys(
       lastModified: download.lastModified,
     },
     pending: null,
-    remember: remember || account != null,
+    onlineOnly,
+    remember: !onlineOnly && (remember || account != null),
     fromCache: false,
     keysChanged: cached != null,
   };

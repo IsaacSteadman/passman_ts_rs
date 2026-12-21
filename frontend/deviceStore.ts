@@ -1,3 +1,11 @@
+import {
+  changeRecord,
+  checkRecord,
+  currentRecord,
+  newerDevice,
+  storageError,
+} from "./deviceFormat";
+import { Failure } from "./failure";
 import { currentFormat, type VaultFormat, checkVault } from "./vaultFormat";
 // Accounts remembered on this device, kept in IndexedDB. Nothing here is
 // synced to the server or between devices. The vault blobs are encrypted with
@@ -68,6 +76,20 @@ export function accountId(username: string, serverNs: string | null): string {
   return JSON.stringify([serverNs ?? "", username]);
 }
 
+let unavailable = false;
+export function deviceStorageAvailable() {
+  return !unavailable;
+}
+
+function warnNewer() {
+  if (document.getElementById("device-update")) return;
+  const notice = document.createElement("div");
+  notice.id = "device-update";
+  notice.setAttribute("role", "alert");
+  notice.textContent = newerDevice;
+  document.body.prepend(notice);
+}
+
 let dbPromise: Promise<IDBDatabase> | null = null;
 
 function openDb(): Promise<IDBDatabase> {
@@ -96,7 +118,11 @@ function openDb(): Promise<IDBDatabase> {
     };
     request.onerror = () => {
       dbPromise = null;
-      reject(request.error);
+      if (request.error?.name === "VersionError") {
+        unavailable = true;
+        warnNewer();
+      }
+      reject(storageError(request.error));
     };
   });
   return dbPromise;
@@ -110,13 +136,17 @@ async function transaction<T>(
   mode: IDBTransactionMode,
   body: (tx: IDBTransaction) => IDBRequest<T> | void,
 ): Promise<T | undefined> {
-  const db = await openDb();
+  const db = await openDb().catch((e) => {
+    if (unavailable && mode === "readonly") return null;
+    throw e;
+  });
+  if (!db) return undefined;
   return new Promise((resolve, reject) => {
     const tx = db.transaction(stores, mode);
     const request = body(tx);
     tx.oncomplete = () => resolve(request ? request.result : undefined);
-    tx.onerror = () => reject(tx.error);
-    tx.onabort = () => reject(tx.error);
+    tx.onerror = () => reject(tx.error ?? new Failure("update", newerDevice));
+    tx.onabort = () => reject(tx.error ?? new Failure("update", newerDevice));
   });
 }
 
@@ -126,20 +156,27 @@ export async function listAccounts(): Promise<RememberedAccount[]> {
     "readonly",
     (tx) => tx.objectStore(ACCOUNTS).getAll(),
   );
-  return (accounts ?? []).sort((a, b) => b.lastUsed - a.lastUsed);
+  if (accounts?.some((a) => !currentRecord(a))) warnNewer();
+  return (accounts ?? [])
+    .filter(currentRecord)
+    .sort((a, b) => b.lastUsed - a.lastUsed);
 }
 
 export async function getAccount(
   id: string,
 ): Promise<RememberedAccount | undefined> {
-  return transaction<RememberedAccount>([ACCOUNTS], "readonly", (tx) =>
-    tx.objectStore(ACCOUNTS).get(id),
+  const account = await transaction<RememberedAccount>(
+    [ACCOUNTS],
+    "readonly",
+    (tx) => tx.objectStore(ACCOUNTS).get(id),
   );
+  if (account) checkRecord(account);
+  return account;
 }
 
 export async function putAccount(account: RememberedAccount): Promise<void> {
   await transaction([ACCOUNTS], "readwrite", (tx) => {
-    tx.objectStore(ACCOUNTS).put(account);
+    changeRecord(tx, ACCOUNTS, account.id, account);
   });
 }
 
@@ -164,12 +201,16 @@ function putCache(
         const records = tx.objectStore(store);
         const request = records.get(vault.id);
         tx.oncomplete = () => resolve();
-        tx.onabort = () => reject(tx.error);
+        tx.onabort = () =>
+          reject(tx.error ?? new Failure("update", newerDevice));
         request.onsuccess = () => {
           const previous = request.result as
             CachedVault | CachedSharedVault | undefined;
           try {
-            if (previous) checkVault(previous, true);
+            if (previous) {
+              checkRecord(previous);
+              checkVault(previous, true);
+            }
             const next = { ...previous, ...vault, ...currentFormat };
             if (
               previous &&
@@ -198,20 +239,22 @@ export async function putVault(
 export async function getUnlockKey<T extends StoredUnlockKey>(
   id: string,
 ): Promise<T | undefined> {
-  return transaction<T>([UNLOCK_KEYS], "readonly", (tx) =>
+  const key = await transaction<T>([UNLOCK_KEYS], "readonly", (tx) =>
     tx.objectStore(UNLOCK_KEYS).get(id),
   );
+  if (key) checkRecord(key);
+  return key;
 }
 
 export async function putUnlockKey(key: StoredUnlockKey): Promise<void> {
   await transaction([UNLOCK_KEYS], "readwrite", (tx) => {
-    tx.objectStore(UNLOCK_KEYS).put(key);
+    changeRecord(tx, UNLOCK_KEYS, key.id, key);
   });
 }
 
 export async function deleteUnlockKey(id: string): Promise<void> {
   await transaction([UNLOCK_KEYS], "readwrite", (tx) => {
-    tx.objectStore(UNLOCK_KEYS).delete(id);
+    changeRecord(tx, UNLOCK_KEYS, id);
   });
 }
 
@@ -238,18 +281,19 @@ export async function putSharedVault(
 
 export async function deleteSharedVault(id: string): Promise<void> {
   await transaction([SHARED_VAULTS], "readwrite", (tx) => {
-    tx.objectStore(SHARED_VAULTS).delete(id);
+    changeRecord(tx, SHARED_VAULTS, id);
   });
 }
 
 /** Deletes everything this device holds for the account. */
 export async function forgetAccount(id: string): Promise<void> {
   await transaction([...ACCOUNT_STORES, SHARED_VAULTS], "readwrite", (tx) => {
-    for (const name of ACCOUNT_STORES) tx.objectStore(name).delete(id);
+    for (const name of ACCOUNT_STORES) changeRecord(tx, name, id);
     const shared = tx.objectStore(SHARED_VAULTS);
     const keys = shared.index("account").getAllKeys(id);
     keys.onsuccess = () => {
-      for (const key of keys.result) shared.delete(key);
+      for (const key of keys.result)
+        changeRecord(tx, SHARED_VAULTS, String(key));
     };
   });
 }

@@ -342,7 +342,10 @@ const passkeyProtector: KeyProtector = {
     }
     // some platforms only return the PRF output when the passkey is used
     prf ??= await evaluate(record);
-    await store({ ...record, wrapped: await wrap(record, prf, secrets) });
+    await store({
+      ...record,
+      wrapped: { ...record.wrapped, ...(await wrap(record, prf, secrets)) },
+    });
   },
 
   async unlock(accountId) {

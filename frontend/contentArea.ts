@@ -129,6 +129,7 @@ export function initContentArea(
   // and unsaved changes are then kept in IndexedDB (encrypted), so it can be
   // unlocked and edited offline.
   let remembered = false;
+  let onlineOnly = false;
   // Whether this session has reached the server since it was unlocked.
   let reachedServer = false;
   // Throttle: only fetch from server if this many ms have elapsed since last fetch.
@@ -197,6 +198,9 @@ export function initContentArea(
       syncedLastModified: currentLastModified,
       pendingBlob,
     }).catch((e) => {
+      if (e instanceof Failure && e.kind === "update") onlineOnly = true;
+      remembered = false;
+      renderDeviceSection();
       statSpan.textContent = `⚠ Couldn't store changes on this device: ${e}`;
     });
   }
@@ -1284,10 +1288,12 @@ export function initContentArea(
   ) as HTMLButtonElement;
 
   function renderDeviceSection(): void {
-    deviceStatus.textContent = remembered
-      ? "This account is remembered on this device: it can be unlocked offline, and changes made offline are saved when you're back online."
-      : "This account isn't stored on this device: it needs a connection to unlock, and nothing is kept after you log out.";
-    rememberButton.style.display = remembered ? "none" : "";
+    deviceStatus.textContent = onlineOnly
+      ? "Online only. Update Passman to use the data on this device."
+      : remembered
+        ? "This account is remembered on this device: it can be unlocked offline, and changes made offline are saved when you're back online."
+        : "This account isn't stored on this device: it needs a connection to unlock, and nothing is kept after you log out.";
+    rememberButton.style.display = remembered || onlineOnly ? "none" : "";
     forgetButton.style.display = remembered ? "" : "none";
     // a remembered account stays on the device: it's locked, not logged out
     logoutButton.textContent = remembered ? "Lock" : "Logout";
@@ -1405,6 +1411,9 @@ export function initContentArea(
         lastUsed: Date.now(),
       });
     } catch (e) {
+      if (e instanceof Failure && e.kind === "update") onlineOnly = true;
+      remembered = false;
+      renderDeviceSection();
       statSpan.textContent = `⚠ Couldn't remember this account on this device: ${e}`;
       return;
     }
@@ -1606,6 +1615,7 @@ export function initContentArea(
       synced,
       pending,
       remember,
+      onlineOnly: skipStorage,
       fromCache,
       keysChanged: changed,
     }: LoginResult): void {
@@ -1622,6 +1632,7 @@ export function initContentArea(
       reachedServer = !fromCache;
       contentDiv.style.display = "";
       render();
+      onlineOnly = !!skipStorage;
       remembered = remember;
       renderDeviceSection();
       renderLockSettings();

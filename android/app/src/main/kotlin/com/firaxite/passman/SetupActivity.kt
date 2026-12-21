@@ -51,6 +51,11 @@ class SetupActivity : Activity() {
             setPadding(0, 0, 0, dp(12))
         }
         column.addView(text("Passman", 28f))
+        if (!settings.readable) {
+            column.addView(text("Update Passman to use this device's settings."))
+            setContentView(column)
+            return
+        }
         column.addView(text("Which Passman server do you use?"))
         serverInput = EditText(this).apply {
             id = R.id.server
@@ -141,6 +146,10 @@ class SetupActivity : Activity() {
     private fun use() {
         val origin = checkedOrigin ?: return
         val settings = ServerSettings(this)
+        if (!settings.readable) {
+            status.text = "Update Passman to use this device's settings."
+            return
+        }
         val previous = settings.origin
         if (previous != null && previous != origin) {
             // what's kept on the device belongs to accounts on the previous

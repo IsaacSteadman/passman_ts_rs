@@ -1,3 +1,10 @@
+import {
+  changeRecord,
+  checkRecord,
+  newerDevice,
+  storageError,
+} from "./deviceFormat";
+import { Failure } from "./failure";
 // The notification keys of this device's push subscriptions, kept in
 // IndexedDB as non-extractable AES-GCM keys: the page stores them when it
 // subscribes, the service worker uses them to open notifications (see
@@ -20,45 +27,62 @@ function open(): Promise<IDBDatabase> {
       request.result.createObjectStore(STORE, { keyPath: "id" });
     };
     request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
+    request.onerror = () => reject(storageError(request.error));
   });
 }
 
+function run(
+  mode: "readwrite",
+  action: (store: IDBObjectStore) => void,
+): Promise<void>;
+function run<T>(
+  mode: "readonly",
+  action: (store: IDBObjectStore) => IDBRequest<T>,
+): Promise<T>;
 async function run<T>(
   mode: IDBTransactionMode,
-  action: (store: IDBObjectStore) => IDBRequest<T>,
-): Promise<T> {
+  action: (store: IDBObjectStore) => IDBRequest<T> | void,
+): Promise<T | void> {
   const db = await open();
   try {
-    return await new Promise<T>((resolve, reject) => {
+    return await new Promise<T | void>((resolve, reject) => {
       const tx = db.transaction(STORE, mode);
       const request = action(tx.objectStore(STORE));
-      tx.oncomplete = () => resolve(request.result);
-      tx.onerror = () => reject(tx.error);
-      tx.onabort = () => reject(tx.error);
+      tx.oncomplete = () => resolve(request ? request.result : undefined);
+      tx.onerror = () => reject(tx.error ?? new Failure("update", newerDevice));
+      tx.onabort = () => reject(tx.error ?? new Failure("update", newerDevice));
     });
   } finally {
     db.close();
   }
 }
 
-export function putPushKey(record: PushKeyRecord): Promise<IDBValidKey> {
-  return run("readwrite", (store) => store.put(record));
+export function putPushKey(record: PushKeyRecord): Promise<void> {
+  return run("readwrite", (store) =>
+    changeRecord(store.transaction, STORE, record.id, record),
+  );
 }
 
 export async function getPushKey(id: string): Promise<PushKeyRecord | null> {
   const record = await run<PushKeyRecord | undefined>("readonly", (store) =>
     store.get(id),
   );
+  if (record) checkRecord(record);
   return record ?? null;
 }
 
-export function deletePushKey(id: string): Promise<undefined> {
-  return run("readwrite", (store) => store.delete(id));
+export function deletePushKey(id: string): Promise<void> {
+  return run("readwrite", (store) =>
+    changeRecord(store.transaction, STORE, id),
+  );
 }
 
-export function allPushKeys(): Promise<PushKeyRecord[]> {
-  return run<PushKeyRecord[]>("readonly", (store) => store.getAll());
+export async function allPushKeys(): Promise<PushKeyRecord[]> {
+  const keys = await run<PushKeyRecord[]>("readonly", (store) =>
+    store.getAll(),
+  );
+  keys.forEach(checkRecord);
+  return keys;
 }
 
 function fromBase64Url(text: string): Uint8Array<ArrayBuffer> {

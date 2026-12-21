@@ -11,16 +11,19 @@ import java.net.URL
 class ServerSettings(context: Context) {
     private val prefs = context.getSharedPreferences("server", Context.MODE_PRIVATE)
 
+    val readable: Boolean get() = prefs.all.let { it.isEmpty() || it["format"] == 1 }
+
     /** The server's origin, e.g. "https://passman.example.com". */
-    val origin: String? get() = prefs.getString(ORIGIN, null)
+    val origin: String? get() = if (readable) prefs.getString(ORIGIN, null) else null
 
     /** The SHA-256 of the server certificate's public key (SubjectPublicKeyInfo)
      *  that is the only one trusted, as colon-separated hex; null to trust any
      *  certificate Android trusts. */
-    val pinnedKey: String? get() = prefs.getString(PINNED_KEY, null)
+    val pinnedKey: String? get() = if (readable) prefs.getString(PINNED_KEY, null) else null
 
     fun save(origin: String, pinnedKey: String?) {
-        prefs.edit().putString(ORIGIN, origin).putString(PINNED_KEY, pinnedKey).apply()
+        check(readable) { "Update Passman to use these settings." }
+        prefs.edit().putInt("format", 1).putString(ORIGIN, origin).putString(PINNED_KEY, pinnedKey).apply()
     }
 
     companion object {

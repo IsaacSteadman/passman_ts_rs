@@ -1,3 +1,8 @@
+import {
+  checkRecord,
+  currentRecord,
+  deviceFormat,
+} from "../frontend/deviceFormat";
 // What the extension keeps between popups. The unlocked session lives in
 // session storage, which browsers keep in memory only and clear when they
 // close (and the background script clears when the extension locks); the
@@ -25,11 +30,15 @@ export const DEFAULT_SETTINGS: Settings = {
 
 export async function loadSettings(): Promise<Settings> {
   const { settings } = await ext.storage.local.get("settings");
+  if (settings !== undefined) checkRecord(settings);
   return { ...DEFAULT_SETTINGS, ...(settings as Partial<Settings>) };
 }
 
 export async function saveSettings(settings: Settings): Promise<void> {
-  await ext.storage.local.set({ settings });
+  const previous = await loadSettings();
+  await ext.storage.local.set({
+    settings: { ...previous, ...settings, format: deviceFormat },
+  });
 }
 
 /** A shared vault as last downloaded and checked. */
@@ -71,11 +80,15 @@ export async function loadSession(): Promise<StoredSession | null> {
   const area = sessionArea();
   if (area == null) return null;
   const { session } = await area.get("session");
-  return (session as StoredSession | undefined) ?? null;
+  if (!currentRecord(session)) {
+    if (session !== undefined) await clearSession();
+    return null;
+  }
+  return session as StoredSession;
 }
 
 export async function saveSession(session: StoredSession): Promise<void> {
-  await sessionArea()?.set({ session });
+  await sessionArea()?.set({ session: { ...session, format: deviceFormat } });
 }
 
 export async function clearSession(): Promise<void> {

@@ -1,3 +1,4 @@
+import { checkRecord } from "./deviceFormat";
 import {
   Failure,
   ServerError,
@@ -260,6 +261,7 @@ export class SharedVault {
   leaving: string[] = [];
   onChange: () => void = () => {};
   private cached = false;
+  cacheUnavailable = false;
   private queue: Promise<void> = Promise.resolve();
 
   private constructor(
@@ -456,6 +458,7 @@ export class SharedVault {
     client: SharingClient,
     cached: CachedSharedVault,
   ): SharedVault {
+    checkRecord(cached);
     checkVault(cached, true);
     const records = cached.records.map((wire) => ({
       wire,
@@ -671,7 +674,7 @@ export class SharedVault {
     }
     if (e instanceof OfflineError)
       this.status = this.hasUnsavedChanges()
-        ? this.client.env.cacheAccount()
+        ? !this.cacheUnavailable && this.client.env.cacheAccount()
           ? "Offline — changes are kept on this device and saved when you're back online"
           : "Offline — changes aren't saved yet; keep this page open until you're back online"
         : "Offline";
@@ -1247,6 +1250,7 @@ export class SharedVault {
         ? { epoch, blob: sc.encryptPending(this.keysFor(epoch), this.data) }
         : null,
     }).catch((e) => {
+      this.cacheUnavailable = true;
       this.status = `⚠ Couldn't keep this vault on the device: ${e}`;
       this.onChange();
     });

@@ -393,7 +393,7 @@ export function initSharedVaultsPanel(
       try {
         addCard(SharedVault.fromCache(client, cached));
       } catch (e) {
-        if (cached.pending) blocked.add(cached.vaultId);
+        if (cached.pending !== null) blocked.add(cached.vaultId);
         status.textContent = `⚠ Couldn't open a shared vault kept on this device: ${errorMessage(e)}`;
       }
     }
@@ -1356,10 +1356,12 @@ export function initSharedVaultsPanel(
     },
 
     hasUnsavedChanges(): boolean {
-      // a remembered account's changes are kept on the device
-      if (deps.cacheAccount() != null) return false;
-      for (const card of cards.values())
-        if (card.vault.hasUnsavedChanges()) return true;
+      for (const { vault } of cards.values())
+        if (
+          (deps.cacheAccount() == null || vault.cacheUnavailable) &&
+          vault.hasUnsavedChanges()
+        )
+          return true;
       return false;
     },
   };

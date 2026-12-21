@@ -222,7 +222,7 @@ const keystoreProtector: KeyProtector = {
     } catch (e) {
       throw await biometricError(e, record);
     }
-    await store({ ...record, wrapped });
+    await store({ ...record, wrapped: { ...record.wrapped, ...wrapped } });
   },
 
   async unlock(accountId) {

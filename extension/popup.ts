@@ -797,7 +797,14 @@ async function start(): Promise<void> {
   initOneDriveGuide();
   await initWasm();
   setClientKind("extension");
-  settings = await loadSettings();
+  try {
+    settings = await loadSettings();
+  } catch (e) {
+    setStatus(e instanceof Error ? e.message : String(e));
+    unlockForm.hidden = true;
+    lockedView.hidden = false;
+    return;
+  }
   const tabId = params.get("tab");
   tab =
     tabId != null

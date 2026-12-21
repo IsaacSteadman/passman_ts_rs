@@ -14,7 +14,9 @@ internal object OfflineVaults {
     fun access(context: Context, params: JSONObject): JSONArray {
         val dir = File(context.noBackupFilesDir, "offline-vaults")
         check(dir.isDirectory || dir.mkdir())
-        fun read(file: AtomicFile) = JSONObject(file.readFully().toString(Charsets.UTF_8))
+        fun read(file: AtomicFile) = JSONObject(file.readFully().toString(Charsets.UTF_8)).also {
+            check(it.opt("format") == 1) { "Update Passman to use this device copy." }
+        }
         if (!params.has("name")) {
             val result = JSONArray()
             for (path in checkNotNull(dir.listFiles())) {
@@ -52,7 +54,7 @@ internal object OfflineVaults {
         }
         val data = params.getString("data")
         require(data.length <= 20 * 1024 * 1024)
-        val record = JSONObject().put("name", name).put("version", UUID.randomUUID().toString()).put("data", data)
+        val record = (existing ?: JSONObject()).put("format", 1).put("name", name).put("version", UUID.randomUUID().toString()).put("data", data)
         val stream = file.startWrite()
         try {
             stream.write(record.toString().toByteArray())

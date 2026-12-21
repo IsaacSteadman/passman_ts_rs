@@ -1,3 +1,4 @@
+import { checkRecord, deviceFormat, storageError } from "./deviceFormat";
 import { button, el } from "./dialog";
 import { callNative, nativeBridge } from "./nativeApp";
 import { saveLocal } from "./localFile";
@@ -29,7 +30,7 @@ export function deviceCopies(
     const request = indexedDB.open("passman-local-files", 1);
     request.onupgradeneeded = () =>
       request.result.createObjectStore("files", { keyPath: "name" });
-    request.onerror = () => reject(request.error);
+    request.onerror = () => reject(storageError(request.error));
     request.onsuccess = () => {
       const db = request.result;
       const tx = db.transaction("files", name ? "readwrite" : "readonly");
@@ -47,12 +48,24 @@ export function deviceCopies(
       if (!name) {
         const list = store.getAll();
         list.onsuccess = () => {
-          result = list.result;
+          try {
+            list.result.forEach(checkRecord);
+            result = list.result;
+          } catch (e) {
+            reject(e);
+          }
         };
         return;
       }
       const current = store.get(name);
       current.onsuccess = () => {
+        try {
+          if (current.result) checkRecord(current.result);
+        } catch (e) {
+          reject(e);
+          tx.abort();
+          return;
+        }
         if (current.result?.version !== previous) {
           tx.abort();
           return;
@@ -61,7 +74,13 @@ export function deviceCopies(
           store.delete(name);
           return;
         }
-        const copy = { name, data, version: crypto.randomUUID() };
+        const copy = {
+          ...current.result,
+          format: deviceFormat,
+          name,
+          data,
+          version: crypto.randomUUID(),
+        };
         store.put(copy);
         result = [copy];
       };
