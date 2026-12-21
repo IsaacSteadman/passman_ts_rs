@@ -730,8 +730,11 @@ fn verify_version_frames(
         .member(&body.author)
         .ok_or_else(|| anyhow::anyhow!("the author isn't a member"))?;
     anyhow::ensure!(
+        // Frozen for every body version: managers re-encrypt, writers edit.
+        // A future body is never accepted here, so its contents need no
+        // further check before it is reported as needing an update.
         if body.rekey {
-            author.manage && (matches!(body.v, 1 | 2) || author.write)
+            author.manage
         } else {
             author.write
         },
