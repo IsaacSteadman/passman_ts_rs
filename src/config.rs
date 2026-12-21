@@ -17,7 +17,7 @@ fn default_push_hosts() -> Vec<String> {
 
 #[derive(Serialize, Deserialize, Clone)]
 #[cfg_attr(feature = "tsbindings", derive(ts_rs::TS))]
-#[serde(rename_all = "PascalCase")]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
 #[cfg_attr(feature = "tsbindings", ts(export))]
 pub struct ServerConfig {
     #[serde(default)]

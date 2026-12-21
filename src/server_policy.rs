@@ -17,7 +17,7 @@ use tokio::{
 // ── On-disk data types (unchanged) ──────────────────────────────────────────
 
 #[derive(Serialize, Deserialize, Clone)]
-#[serde(rename_all = "PascalCase")]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
 #[cfg_attr(feature = "tsbindings", derive(ts_rs::TS))]
 #[cfg_attr(feature = "tsbindings", ts(export))]
 pub struct LimitPolicyData {
@@ -112,7 +112,7 @@ impl LimitPolicyData {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Clone)]
 #[serde(rename_all = "PascalCase")]
 #[cfg_attr(feature = "tsbindings", derive(ts_rs::TS))]
 #[cfg_attr(feature = "tsbindings", ts(export))]
@@ -133,6 +133,43 @@ pub enum InnerPolicyConfig {
         #[serde(flatten)]
         data: LimitPolicyData,
     },
+}
+
+// Serde's flatten cannot enforce deny_unknown_fields on the outer
+// policy. Consume Password first, then strictly check the remaining tagged
+// object. Empty struct variants also reject extra fields (unit variants
+// would silently ignore them).
+impl<'de> Deserialize<'de> for PolicyConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "PascalCase")]
+        struct Input {
+            password: String,
+            #[serde(flatten)]
+            policy: Policy,
+        }
+        #[derive(Deserialize)]
+        #[serde(
+            tag = "PolicyType",
+            rename_all = "SCREAMING_SNAKE_CASE",
+            deny_unknown_fields
+        )]
+        enum Policy {
+            #[serde(rename = "ROOT_POLICY")]
+            Root {},
+            #[serde(rename = "NULL_POLICY")]
+            Null {},
+            #[serde(rename = "LIMITED_POLICY")]
+            Limited(LimitPolicyData),
+        }
+        let Input { password, policy } = Input::deserialize(d)?;
+        let inner = match policy {
+            Policy::Root {} => InnerPolicyConfig::RootPolicy,
+            Policy::Null {} => InnerPolicyConfig::NullPolicy,
+            Policy::Limited(data) => InnerPolicyConfig::LimitedPolicy { data },
+        };
+        Ok(Self { password, inner })
+    }
 }
 
 // ── Runtime types ────────────────────────────────────────────────────────────

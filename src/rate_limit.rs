@@ -38,7 +38,7 @@ use std::{
 };
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(rename_all = "PascalCase", default)]
+#[serde(rename_all = "PascalCase", default, deny_unknown_fields)]
 pub struct RateLimitConfig {
     /// Off only for local testing.
     pub enabled: bool,
