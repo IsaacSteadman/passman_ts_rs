@@ -172,7 +172,10 @@ impl AppState {
                 eprintln!(
                     "Error occured attempting to read\n  e={e:?}\n  username={username:?}\n  path={user_path:?}"
                 );
-                return Err(failed(true));
+                return Err(HttpResponse::InternalServerError().json(json!({
+                    "type": "E_USER_HEADER",
+                    "message": "The server could not read the account header."
+                })));
             }
             Ok(o) => o,
         };

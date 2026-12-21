@@ -49,6 +49,36 @@ fn boot_requests_dir_from_env() -> Option<PathBuf> {
         .map(|state| PathBuf::from(state).join("boot-requests"))
 }
 
+/// Bump for EVERY server-written format change, including user headers,
+/// shared vaults, infrastructure, boot state and push subscriptions. Keep
+/// this marker inside server_data so snapshots and rollback copies include it.
+const DATA_FORMAT: u64 = 1;
+
+async fn check_data_format(dir: &std::path::Path) -> anyhow::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let path = dir.join(".format");
+    match tokio::fs::read_to_string(&path).await {
+        Ok(text) => {
+            let version = text
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| anyhow::anyhow!("Invalid server data format marker {path:?}"))?;
+            anyhow::ensure!(
+                version == DATA_FORMAT,
+                "Unsupported server data format {version} in {path:?} (expected {DATA_FORMAT}). Update Passman or restore matching data."
+            );
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut file = tokio::fs::File::create_new(&path).await?;
+            file.write_all(format!("{DATA_FORMAT}\n").as_bytes())
+                .await?;
+            file.sync_all().await?;
+        }
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
+}
+
 /// Builds the server's state from its config and the data in `base_dir`
 /// (and boot key release requests in `boot_requests`, if not with the data).
 async fn app_state(
@@ -65,11 +95,12 @@ async fn app_state(
     let push_contact = config.push_contact.clone();
     let push_hosts = config.push_hosts.clone();
     let upload_kib = (config.max_buffered_upload_bytes / 1024).max(1) as usize;
-    let (policies_and_config, join_handle) = PolicyStorage::new(base_dir, config).await?;
     // holds the vaults and password hashes, so only the service account may
     // list or open it (set_permissions also fixes a directory created earlier)
     let server_data_dir = base_dir.join("server_data");
     crate::shared_vaults::create_private_dir(&server_data_dir).await?;
+    check_data_format(&server_data_dir).await?;
+    let (policies_and_config, join_handle) = PolicyStorage::new(base_dir, config).await?;
     let shared_vaults = SharedVaults::load(&server_data_dir.join(".shared")).await?;
     let boot_requests = boot_requests.unwrap_or_else(|| server_data_dir.join(".boot/requests"));
     let boot = BootRegistry::load(&server_data_dir.join(".boot"), &boot_requests).await?;
