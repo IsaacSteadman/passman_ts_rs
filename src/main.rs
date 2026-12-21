@@ -2531,4 +2531,114 @@ mod tests {
             .to_request();
         assert_eq!(test::call_service(&app, req).await.status().as_u16(), 404);
     }
+
+    #[actix_web::test]
+    async fn data_marker_precedes_loading_storage() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::write(dir.join("policies.json"), "{}").unwrap();
+        let (_, _, task) = app_state(dir, test_config(), None).await.unwrap();
+        task.abort();
+        let marker = dir.join("server_data/.format");
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap().trim(),
+            DATA_FORMAT.to_string()
+        );
+        std::fs::write(&marker, "999").unwrap();
+        let err = app_state(dir, test_config(), None).await.err().unwrap();
+        assert!(err.to_string().contains("Update Passman"));
+        assert_eq!(std::fs::read_to_string(marker).unwrap(), "999");
+    }
+
+    #[actix_web::test]
+    async fn settings_name_unknown_fields() {
+        for extra in [
+            r#""Typo":1"#,
+            r#""RateLimit":{"Typo":1}"#,
+            r#""MinimumClientVersions":{"Typo":"1.0.0"}"#,
+        ] {
+            let text = format!(r#"{{"ServerAccessPassword":"test",{extra}}}"#);
+            let err = serde_json::from_str::<config::ServerConfig>(&text)
+                .err()
+                .unwrap();
+            assert!(err.to_string().contains("Typo"), "{err}");
+        }
+        for kind in ["ROOT_POLICY", "NULL_POLICY", "LIMITED_POLICY"] {
+            let mut value = serde_json::json!({"Password":"pw","PolicyType":kind});
+            if kind == "LIMITED_POLICY" {
+                value["MaxAccounts"] = 1.into();
+                value["NumAccounts"] = 0.into();
+                value["MaxDataSize"] = 50.into();
+            }
+            serde_json::from_value::<server_policy::PolicyConfig>(value.clone()).unwrap();
+            value["Typo"] = true.into();
+            let err = serde_json::from_value::<server_policy::PolicyConfig>(value)
+                .err()
+                .unwrap();
+            assert!(err.to_string().contains("Typo"), "{err}");
+        }
+    }
+
+    #[actix_web::test]
+    async fn minimum_versions_only_gate_client_api() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = serde_json::from_str(r#"{"ServerAccessPassword":"testpass","MinimumClientVersions":{"web":"1.10.0","android":"1.0.0"}}"#).unwrap();
+        let state = make_test_app_with(tmp.path(), "{}", config).await;
+        std::fs::write(tmp.path().join("index.html"), "new app").unwrap();
+        let app = test::init_service(
+            App::new()
+                .app_data(state)
+                .app_data(web::Data::new(FrontendMode::StaticFiles(tmp.path().into())))
+                .wrap(middleware::from_fn(client_version::gate))
+                .configure(routes::push::configure)
+                .default_service(web::to(routes::frontend::frontend_handler)),
+        )
+        .await;
+        for header in [
+            None,
+            Some("web/x"),
+            Some("unknown/1.0.0"),
+            Some("web/1.9.9"),
+        ] {
+            let mut req = test::TestRequest::get().uri("/push/v1/vapid");
+            if let Some(header) = header {
+                req = req.insert_header(("Passman-Client", header));
+            }
+            let res = test::call_service(&app, req.to_request()).await;
+            assert_eq!(res.status().as_u16(), 426);
+            let body: serde_json::Value = test::read_body_json(res).await;
+            assert_eq!(body["type"], "update-required");
+            assert_eq!(body["minimum"], "1.10.0");
+        }
+        for header in ["web/1.10.0", "android/1.1.0", "extension/0.1.0"] {
+            let req = test::TestRequest::get()
+                .uri("/push/v1/vapid")
+                .insert_header(("Passman-Client", header))
+                .to_request();
+            assert_eq!(test::call_service(&app, req).await.status().as_u16(), 200);
+        }
+        let req = test::TestRequest::get().uri("/").to_request();
+        assert_eq!(test::call_and_read_body(&app, req).await, "new app");
+    }
+
+    #[actix_web::test]
+    async fn unreadable_header_is_not_a_failed_login() {
+        use actix_web::HttpMessage;
+        let tmp = tempfile::tempdir().unwrap();
+        let state = make_test_app(tmp.path()).await;
+        let app = init_app!(state);
+        std::fs::write(tmp.path().join("server_data/alice"), b"x").unwrap();
+        let req = with_credentials(test::TestRequest::get(), &sharing::b64_encode(&[1; 64]))
+            .uri("/pass-table?username=alice")
+            .to_request();
+        let res = test::call_service(&app, req).await;
+        assert_eq!(res.status().as_u16(), 500);
+        assert!(
+            !res.request()
+                .extensions()
+                .contains::<rate_limit::AuthOutcome>()
+        );
+        let body: serde_json::Value = test::read_body_json(res).await;
+        assert_eq!(body["type"], "E_USER_HEADER");
+    }
 }

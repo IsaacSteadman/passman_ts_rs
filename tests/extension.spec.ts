@@ -366,3 +366,55 @@ test("extension opens its bundled offline vault editor without server access", a
   }
   await expect(page.getByText("Add Table")).toBeVisible();
 });
+
+test("a future session is discarded and 426 remains visible in the popup", async ({
+  context,
+  worker,
+}) => {
+  await worker.evaluate(() =>
+    chrome.storage.session.set({ session: { format: 2 } }),
+  );
+  const popup = await context.newPage();
+  let header: string | null = null;
+  await popup.route("**/pass-table?*", async (route) => {
+    header = await route.request().headerValue("Passman-Client");
+    await route.fulfill({
+      status: 426,
+      json: { type: "update-required", minimum: "2.0.0", future: 42 },
+    });
+  });
+  await popup.goto(
+    `chrome-extension://${new URL(worker.url()).host}/popup.html`,
+  );
+  await expect(popup.locator("#locked")).toBeVisible();
+  expect(
+    await worker.evaluate(() => chrome.storage.session.get("session")),
+  ).toEqual({});
+  await popup.fill("input[name=server]", SERVER);
+  await popup.fill("input[name=username]", "abcd");
+  await popup.fill("input[name=password]", PASSWORD);
+  await popup.click("button:has-text('Unlock')");
+  await expect(popup.locator("#passman-update")).toContainText(
+    "Update Passman",
+  );
+  expect(header).toBe("extension/" + require("../package.json").version);
+});
+
+test("newer settings stay intact and require an update", async ({
+  context,
+  worker,
+}) => {
+  const settings = { format: 2, server: SERVER, future: "preserve" };
+  await worker.evaluate(
+    (settings) => chrome.storage.local.set({ settings }),
+    settings,
+  );
+  const popup = await context.newPage();
+  await popup.goto(
+    `chrome-extension://${new URL(worker.url()).host}/popup.html`,
+  );
+  await expect(popup.locator("#status")).toContainText("Update Passman");
+  expect(
+    await worker.evaluate(() => chrome.storage.local.get("settings")),
+  ).toEqual({ settings });
+});

@@ -470,3 +470,169 @@ test("shared content and device drafts obey the same gates as personal saves", a
     }
   }
 });
+
+test("a newer device database stays intact and allows online use", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve, reject) => {
+        const request = indexedDB.open("passman", 4);
+        request.onupgradeneeded = () =>
+          request.result.createObjectStore("future");
+        request.onsuccess = () => {
+          request.result.close();
+          resolve();
+        };
+        request.onerror = () => reject(request.error);
+      }),
+  );
+  await open(page, v1, true);
+  await expect(page.locator("#device-update")).toContainText(
+    "saved by a newer Passman",
+  );
+  await expect(page.locator("#content")).toBeVisible();
+  expect(
+    await page.evaluate(
+      async () =>
+        (await indexedDB.databases()).find((d) => d.name === "passman")
+          ?.version,
+    ),
+  ).toBe(4);
+});
+
+for (const pending of [false, true]) {
+  test(`newer cache is kept and ${pending ? "blocks pending edits" : "allows online unlock"}`, async ({
+    page,
+  }) => {
+    const account = await open(page, v1, true);
+    await expect(page.locator("#content")).toBeVisible();
+    await page.click("button[name=logout]");
+    const cache = (write: boolean) =>
+      page.evaluate(
+        ({ write, pending }) =>
+          new Promise<number[]>((resolve, reject) => {
+            const request = indexedDB.open("passman");
+            request.onsuccess = () => {
+              const db = request.result;
+              const tx = db.transaction("vaults", "readwrite");
+              const store = tx.objectStore("vaults");
+              const read = store.getAll();
+              read.onsuccess = () => {
+                const record = read.result[0];
+                if (write)
+                  store.put({
+                    ...record,
+                    format: 2,
+                    readVersion: 2,
+                    writeVersion: 2,
+                    syncedBlob: new Uint8Array([42]),
+                    pendingBlob: pending ? new Uint8Array([99]) : null,
+                  });
+                tx.oncomplete = () =>
+                  resolve([
+                    record.format,
+                    ...record.syncedBlob,
+                    ...(record.pendingBlob ?? []),
+                  ]);
+              };
+              tx.onabort = () => reject(tx.error);
+              db.close();
+            };
+          }),
+        { write, pending },
+      );
+    await cache(true);
+    await page.click(`.pm-account:has-text('${account.username}')`);
+    await page.fill("#unlock-password", password);
+    await page.click("#remembered input[name=unlock]");
+    if (pending) {
+      await expect(page.getByText(/Update Passman/)).toBeVisible();
+      await expect(page.locator("#content")).toBeHidden();
+    } else {
+      await expect(page.locator("#content")).toBeVisible();
+      await save(page, "button:has-text('Add Table')");
+    }
+    expect(await cache(false)).toEqual(pending ? [2, 42, 99] : [2, 42]);
+  });
+}
+
+for (const kind of ["web", "android"]) {
+  test(`${kind} identifies itself and offers an update on 426`, async ({
+    page,
+  }) => {
+    let header: string | null = null;
+    const body = { type: "update-required", minimum: "2.0.0", future: 42 };
+    if (kind === "android") {
+      await page.addInitScript((body) => {
+        const bridge = new EventTarget();
+        Object.assign(globalThis, {
+          passmanNative: Object.assign(bridge, {
+            postMessage(message: string) {
+              const { method, params, id } = JSON.parse(message);
+              if (method === "fetch")
+                document.body.dataset.client =
+                  new Headers(params.headers).get("Passman-Client") ?? "";
+              const result =
+                method === "config"
+                  ? { server: location.origin }
+                  : method === "fetch"
+                    ? {
+                        status: 426,
+                        statusText: "Upgrade Required",
+                        headers: [],
+                        body: btoa(JSON.stringify(body)),
+                      }
+                    : false;
+              bridge.dispatchEvent(
+                new MessageEvent("message", {
+                  data: JSON.stringify({ id, result }),
+                }),
+              );
+            },
+          }),
+        });
+      }, body);
+    } else
+      await page.route("**/pass-table?*", async (route) => {
+        header = await route.request().headerValue("Passman-Client");
+        await route.fulfill({ status: 426, json: body });
+      });
+    await page.goto("/?server_pass=test");
+    await page.waitForLoadState("networkidle");
+    await page.fill("#login-username", "abcd");
+    await page.fill("#login-password", "1234");
+    await page.click("#login input[name=submit]");
+    const banner = page.locator("#passman-update");
+    await expect(banner).toContainText("Update Passman");
+    await expect(banner.getByText("Reload")).toHaveCount(
+      kind === "web" ? 1 : 0,
+    );
+    if (kind === "android")
+      header = await page.locator("body").getAttribute("data-client");
+    expect(header).toBe(kind + "/" + require("../package.json").version);
+    await expect(page.locator("#error-panel")).not.toContainText("Wrong");
+  });
+}
+
+test("server error classification tolerates additional response fields", async () => {
+  const { describeError } = await import("../frontend/failure");
+  for (const [status, type, kind] of [
+    [400, "E_AUTH", "credentials"],
+    [400, "E_SERVER_NS", "credentials"],
+    [426, "E_AUTH", "update"],
+    [500, "E_USER_HEADER", "server"],
+  ] as const) {
+    const error = await describeError(
+      Response.json({ type, extra: { v: 2 } }, { status }),
+    );
+    expect(error.kind).toBe(kind);
+  }
+  for (const [value, kind] of [
+    [{ ...v1, format: 0 }, "damaged"],
+    [{ ...v1, format: 2, readVersion: 2, writeVersion: 2 }, "update"],
+  ] as const) {
+    expect(() => checkVault(value)).toThrow(expect.objectContaining({ kind }));
+  }
+});
