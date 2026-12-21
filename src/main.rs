@@ -1651,9 +1651,9 @@ mod tests {
             .unwrap();
         assert_eq!(header.suite, 1);
         let counts = state.rate_limiter.failure_counts();
-        for suite in [None, Some("2")] {
+        for (user, suite) in [("judy", None), ("judy", Some("2")), ("nobody", None)] {
             let mut req = test::TestRequest::get()
-                .uri("/pass-table?username=judy")
+                .uri(&format!("/pass-table?username={user}"))
                 .peer_addr("10.0.1.10:1234".parse().unwrap())
                 .insert_header((routes::base::SERVER_PASS_HEADER, "testpass"))
                 .insert_header((routes::base::AUTH_KEY_HEADER, "malformed"));
@@ -1664,6 +1664,18 @@ mod tests {
             assert_eq!(resp.status().as_u16(), 409);
             let body: serde_json::Value = test::read_body_json(resp).await;
             assert_eq!(body, serde_json::json!({"type":"kdf-mismatch","suite":1}));
+            assert_eq!(state.rate_limiter.failure_counts(), counts);
+        }
+        // a malformed key gets the same answer whether or not the account exists
+        for user in ["judy", "nobody"] {
+            let req = test::TestRequest::get()
+                .uri(&format!("/pass-table?username={user}"))
+                .peer_addr("10.0.1.10:1234".parse().unwrap())
+                .insert_header((routes::base::SERVER_PASS_HEADER, "testpass"))
+                .insert_header(("Passman-Kdf", "1"))
+                .insert_header((routes::base::AUTH_KEY_HEADER, "malformed"));
+            let resp = test::call_service(&app, req.to_request()).await;
+            assert_eq!(resp.status().as_u16(), 400, "{user}");
             assert_eq!(state.rate_limiter.failure_counts(), counts);
         }
         // judy logs in from 10.0.0.1

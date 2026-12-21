@@ -732,7 +732,9 @@ for (const reported of [1, 99]) {
     if (reported === 1) {
       await page.fill("#login-password", "1234");
       await page.click("#login input[name=submit]");
-      await expect(page.locator("#error-panel")).toContainText(weaker);
+      await expect(page.locator("#error-panel")).toContainText(
+        "Update Passman",
+      );
       expect(sent).toBe(1);
     }
   });

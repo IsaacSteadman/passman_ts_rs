@@ -147,6 +147,20 @@ impl AppState {
             });
             auth_error(password_header_name)
         };
+        let kdf_mismatch = |suite: u32| {
+            HttpResponse::Conflict().json(json!({"type":"kdf-mismatch","suite":suite}))
+        };
+        // An unknown username answers exactly like an account on the newest
+        // suite, so neither check reveals which accounts exist.
+        let missing = || {
+            if kdf_header(req, "Passman-Kdf") != Some(passman_crypto::NEWEST_KDF) {
+                return kdf_mismatch(passman_crypto::NEWEST_KDF);
+            }
+            match validate_password(password, password_header_name) {
+                Err(e) => e,
+                Ok(_) => failed(false),
+            }
+        };
         let user_path = self.server_data_dir.join(username);
         let existing = self.user_locks().get(username).cloned();
         let user_lock = match existing {
@@ -156,7 +170,7 @@ impl AppState {
                     .await
                     .is_ok_and(|m| m.is_file());
                 if !is_file {
-                    return Err(failed(false));
+                    return Err(missing());
                 }
                 self.user_locks()
                     .entry(username.to_string())
@@ -172,7 +186,7 @@ impl AppState {
                         "Error occured attempting to open\n  e={e:?}\n  username={username:?}\n  path={user_path:?}"
                     );
                 }
-                return Err(failed(false));
+                return Err(missing());
             }
             Ok(o) => o,
         };
@@ -189,9 +203,7 @@ impl AppState {
             Ok(o) => o,
         };
         if kdf_header(req, "Passman-Kdf") != Some(udh.suite) {
-            return Err(
-                HttpResponse::Conflict().json(json!({"type":"kdf-mismatch","suite":udh.suite}))
-            );
+            return Err(kdf_mismatch(udh.suite));
         }
         let password = validate_password(password, password_header_name)?;
         if !udh.matches(&password) {

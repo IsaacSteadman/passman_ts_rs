@@ -31,6 +31,8 @@ pub fn hash_size() -> usize {
 /// Retire weak suites from normal login. Only an explicit user-confirmed
 /// upgrade may use them, since a fresh device cannot detect a lying server.
 pub const MIN_KDF: u32 = 1;
+/// What new accounts use, and what the server reports for unknown usernames.
+pub const NEWEST_KDF: u32 = 1;
 pub fn supported_kdf(id: u32) -> bool {
     id >= MIN_KDF && matches!(id, 1)
 }

@@ -267,10 +267,9 @@ export async function unlockWithPassword(
       (await getAccount(id))?.suite ?? 0,
       await suitePin(serverUrl("/").origin, username),
     );
-    const suite = chooseSuite({
-      reported: pinned && pinned <= newestSuite ? pinned : newestSuite,
-      pinned,
-    });
+    // Start with what this device last used. A pin above newestSuite means
+    // a newer Passman used this account here, so this one needs an update.
+    const suite = chooseSuite({ reported: pinned || newestSuite, pinned });
     const keys = await deriveUserKeys(username, password, suite, pinned);
     return await unlockWithKeys(
       username,
