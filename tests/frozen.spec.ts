@@ -81,6 +81,23 @@ test("frozen sharing, future signatures and read-only cache", async () => {
   expect(() => sc.checkBundle(futureBundle)).toThrow(
     expect.objectContaining({ kind: "update" }),
   );
+  const futureMember = {
+    ...record.body.members[1],
+    fingerprint: sc.fingerprintOf(futureBundle),
+  };
+  expect(() =>
+    sc.newRecord(
+      file("alice.secret").toString("base64url"),
+      record,
+      record.body.vaultId,
+      "alice",
+      [record.body.members[0], futureMember],
+      new Map([
+        ["alice", a],
+        ["bob", futureBundle],
+      ]),
+    ),
+  ).toThrow(expect.objectContaining({ kind: "update" }));
   const next = wasm.record_sign(
     file("alice.secret"),
     JSON.stringify({
@@ -114,6 +131,9 @@ test("frozen sharing, future signatures and read-only cache", async () => {
   expect(() => sc.verifyAnchorRecord(next, a)).toThrow(
     expect.objectContaining({ kind: "update" }),
   );
+  expect(() => sc.recordSignerFingerprint(null, next)).toThrow(
+    expect.objectContaining({ kind: "update" }),
+  );
   const id = record.body.vaultId;
   const client = new SharingClient({
     session: () => ({
@@ -130,6 +150,12 @@ test("frozen sharing, future signatures and read-only cache", async () => {
     }),
     cacheAccount: () => null,
   });
+  client.request = async () =>
+    Response.json({ bundle: Buffer.from(futureBundle).toString("base64url") });
+  await expect(client.identityOf("bob")).rejects.toMatchObject({
+    kind: "update",
+  });
+  expect(client.needsIdentityUpdate(futureMember.fingerprint)).toBe(true);
   client.bundleByFingerprint = async (fp) =>
     fp === sc.fingerprintOf(a) ? a : b;
   client.ok = async (method, path) => {

@@ -109,6 +109,22 @@ export function formatSize(bytes: number): string {
 export class SharingClient {
   private generation = 0;
   private bundles = new Map<string, Uint8Array>();
+  private newerIdentities = new Set<string>();
+
+  needsIdentityUpdate(fingerprint: string): boolean {
+    return this.newerIdentities.has(fingerprint);
+  }
+
+  private rememberBundle(fingerprint: string, bytes: Uint8Array): void {
+    try {
+      sc.checkBundle(bytes);
+    } catch (e) {
+      if (e instanceof Failure && e.kind === "update")
+        this.newerIdentities.add(fingerprint);
+      throw e;
+    }
+    this.bundles.set(fingerprint, bytes);
+  }
 
   constructor(readonly env: SharingEnv) {}
 
@@ -117,6 +133,7 @@ export class SharingClient {
   reset(): void {
     this.generation++;
     this.bundles.clear();
+    this.newerIdentities.clear();
   }
 
   username(): string {
@@ -203,8 +220,7 @@ export class SharingClient {
     const bytes = fromBase64Url(bundle);
     if (sc.fingerprintOf(bytes) !== fingerprint)
       throw new TamperError("the server sent the wrong identity");
-    sc.checkBundle(bytes);
-    this.bundles.set(fingerprint, bytes);
+    this.rememberBundle(fingerprint, bytes);
     return bytes;
   }
 
@@ -234,8 +250,7 @@ export class SharingClient {
     const { bundle } = (await response.json()) as { bundle: string };
     const bytes = fromBase64Url(bundle);
     const fingerprint = sc.fingerprintOf(bytes);
-    sc.checkBundle(bytes);
-    this.bundles.set(fingerprint, bytes);
+    this.rememberBundle(fingerprint, bytes);
     return { bundle: bytes, fingerprint };
   }
 
@@ -677,15 +692,16 @@ export class SharedVault {
   }
 
   private async pullVersion(): Promise<void> {
-    this.adopt(
-      await SharedVault.fetchVersion(
-        this.client,
-        this.id,
-        this.records,
-        this.keysFor(this.latest.body.seq),
-        this.synced,
-      ),
+    const next = await SharedVault.fetchVersion(
+      this.client,
+      this.id,
+      this.records,
+      this.keysFor(this.latest.body.seq),
+      this.synced,
     );
+    if (this.needsUpdate && next.body.version <= this.synced.body.version)
+      throw new sc.SharedUpdate();
+    this.adopt(next);
   }
 
   private enqueue(task: () => Promise<void>, refresh = false): Promise<void> {
@@ -995,11 +1011,21 @@ export class SharedVault {
       const secret = this.client.identitySecret();
       const username = this.client.username();
       const bundles = new Map<string, Uint8Array>();
-      for (const member of members)
-        bundles.set(
-          member.username,
-          await this.client.bundleByFingerprint(member.fingerprint),
-        );
+      for (const member of members) {
+        try {
+          bundles.set(
+            member.username,
+            await this.client.bundleByFingerprint(member.fingerprint),
+          );
+        } catch (e) {
+          if (this.client.needsIdentityUpdate(member.fingerprint))
+            throw new Failure(
+              "update",
+              `Update Passman to use ${member.username}'s identity.`,
+            );
+          throw e;
+        }
+      }
       const { wire: recordWire, keys } = sc.newRecord(
         secret,
         this.latest,

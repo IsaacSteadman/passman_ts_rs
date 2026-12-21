@@ -7,6 +7,7 @@ import { type VaultFormat, checkVault, forWrite } from "./vaultFormat";
 // versions.
 
 import {
+  anchor_fingerprint,
   content_hash,
   epoch_key_context,
   epoch_secret_generate,
@@ -244,9 +245,9 @@ export function recordSignerFingerprint(
   prev: VerifiedRecord | null,
   wire: Uint8Array,
 ): string | null {
+  if (!prev) return checked(() => anchor_fingerprint(wire));
   const body = unverifiedRecordBody(wire);
-  if (!prev && body.v !== 1) verifyAnchorRecord(wire, new Uint8Array());
-  const members = (prev?.body ?? body).members;
+  const members = prev.body.members;
   return members.find((m) => m.username === body.author)?.fingerprint ?? null;
 }
 

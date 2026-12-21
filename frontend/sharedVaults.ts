@@ -263,6 +263,10 @@ export function initSharedVaultsPanel(
           `${contact.method === "qr" ? "QR code" : "safety number"}, ${new Date(contact.verifiedAt).toLocaleDateString()}`,
         ),
       );
+      if (client.needsIdentityUpdate(contact.fingerprint))
+        li.append(
+          el("span", "pm-unverified", "Update Passman to use this identity."),
+        );
       const forget = button("Forget");
       forget.addEventListener("click", async () => {
         const sharing = deps.getSharing();
@@ -987,6 +991,8 @@ export function initSharedVaultsPanel(
 
     /** How this user knows a member's identity. */
     private verification(member: Member): { text: string; ok: boolean } {
+      if (client.needsIdentityUpdate(member.fingerprint))
+        return { text: "Update Passman to use this identity.", ok: false };
       const session = deps.getSession();
       if (member.username === session?.username)
         return { text: "you", ok: true };
@@ -1001,6 +1007,7 @@ export function initSharedVaultsPanel(
       const { vault } = this;
       const canManage = vault.canManage() && !vault.removed && !vault.pending;
       const current = vault.latest.body.members;
+      if (vault.needsUpdate) this.draft = null;
       const members = this.draft ?? current;
       const leaving = new Set(vault.leaving);
       const session = deps.getSession();
@@ -1082,10 +1089,25 @@ export function initSharedVaultsPanel(
         const add = el("button", "pm-btn pm-btn-ghost", "Add");
         add.type = "submit";
         addForm.append(select, write, manage, add);
-        addForm.addEventListener("submit", (event) => {
+        addForm.addEventListener("submit", async (event) => {
           event.preventDefault();
-          const contact = contacts()[select.value];
+          const name = select.value;
+          const contact = contacts()[name];
           if (contact == null) return;
+          try {
+            await client.bundleByFingerprint(contact.fingerprint);
+          } catch (e) {
+            this.statusLine.textContent = `${name}: ${errorMessage(e)}`;
+            renderContacts();
+            return;
+          }
+          if (
+            !addForm.isConnected ||
+            !vault.canManage() ||
+            select.value !== name ||
+            contacts()[name]?.fingerprint !== contact.fingerprint
+          )
+            return;
           this.setDraft([
             ...members,
             {

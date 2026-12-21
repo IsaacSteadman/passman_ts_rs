@@ -296,6 +296,27 @@ fn entity_tag(version: &VersionBody) -> header::EntityTag {
     header::EntityTag::new_strong(format!("{}-{}", version.epoch, version.version))
 }
 
+// Ordering and request ownership are known here, even for future bodies.
+// Reject inconsistent envelopes before reporting an unsupported payload.
+fn submitted_version(
+    record: &RecordBody,
+    wire: &[u8],
+    bundle: &[u8],
+    username: &str,
+    previous: u64,
+    allow_rekey: bool,
+) -> anyhow::Result<VersionBody> {
+    let frames = sharing::decode_frames(wire, 4)?;
+    let claimed: sharing::VersionEnvelope = serde_json::from_slice(frames[0])?;
+    anyhow::ensure!(
+        previous.checked_add(1) == Some(claimed.version)
+            && claimed.author == username
+            && (allow_rekey || !claimed.rekey),
+        "not the next version"
+    );
+    sharing::verify_version(record, wire, bundle)
+}
+
 /// Checks a version's contents fit the vault and its time is plausible.
 fn check_version(
     version: &VersionBody,
@@ -645,13 +666,11 @@ pub async fn create(
     if record.author != params.username || !valid_id(&record.vault_id) {
         return invalid(anyhow::anyhow!("the record must be yours, with a valid id"));
     }
-    let version = match sharing::verify_version(&record, version_wire, &bundle) {
-        Err(e) => return invalid(e),
-        Ok(o) => o,
-    };
-    if version.version != 1 || version.author != params.username || version.rekey {
-        return invalid(anyhow::anyhow!("not a first version"));
-    }
+    let version =
+        match submitted_version(&record, version_wire, &bundle, &params.username, 0, false) {
+            Err(e) => return invalid(e),
+            Ok(o) => o,
+        };
     if let Err(e) = check_version(&version, version_wire, &limits) {
         return e;
     }
@@ -836,13 +855,17 @@ pub async fn post_record(
             &format!("{name} is leaving the vault and must be removed"),
         );
     }
-    let version = match sharing::verify_version(&record, version_wire, &bundle) {
+    let version = match submitted_version(
+        &record,
+        version_wire,
+        &bundle,
+        &params.username,
+        state.version.version,
+        true,
+    ) {
         Err(e) => return invalid(e),
         Ok(o) => o,
     };
-    if version.version != state.version.version + 1 || version.author != params.username {
-        return invalid(anyhow::anyhow!("not the next version"));
-    }
     if let Err(e) = check_version(&version, version_wire, &limits) {
         return e;
     }
@@ -989,7 +1012,7 @@ pub async fn put_version(
         return read_only_error();
     }
     if let Ok(frames) = sharing::decode_frames(&body.data, 4)
-        && let Ok(claimed) = serde_json::from_slice::<VersionBody>(frames[0])
+        && let Ok(claimed) = serde_json::from_slice::<sharing::VersionEnvelope>(frames[0])
         && claimed.epoch != state.record.seq
     {
         return HttpResponse::Conflict().json(json!({
@@ -1001,16 +1024,17 @@ pub async fn put_version(
     if let Err(e) = check_if_match(&if_match, &entity_tag(&state.version)) {
         return e;
     }
-    let version = match sharing::verify_version(&state.record, &body.data, &bundle) {
+    let version = match submitted_version(
+        &state.record,
+        &body.data,
+        &bundle,
+        &params.username,
+        state.version.version,
+        false,
+    ) {
         Err(e) => return invalid(e),
         Ok(o) => o,
     };
-    if version.version != state.version.version + 1
-        || version.author != params.username
-        || version.rekey
-    {
-        return invalid(anyhow::anyhow!("not the next version"));
-    }
     if let Err(e) = check_version(&version, &body.data, &limits) {
         return e;
     }

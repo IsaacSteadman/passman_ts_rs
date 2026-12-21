@@ -36,12 +36,15 @@ fn load(data: &Path, env: &str) -> Result<Option<(Config, [u8; 32])>> {
     }
     let wire = fs::read(vault.join("current"))?;
     let version: VersionEnvelope = serde_json::from_slice(decode_frames(&wire, 4)?[0])?;
-    let bundle = |r: &RecordBody, user: &str| -> Result<Vec<u8>> {
+    let bundle = |member: &sharing::Member| -> Result<Vec<u8>> {
+        let file = sharing::fingerprint_hex(&member.fingerprint).context("bad fingerprint")?;
+        Ok(fs::read(shared.join("identities/bundles").join(file))?)
+    };
+    let author_bundle = |r: &RecordBody, user: &str| -> Result<Vec<u8>> {
         let member = r
             .member(user)
             .context("unknown archive configuration author")?;
-        let file = sharing::fingerprint_hex(&member.fingerprint).context("bad fingerprint")?;
-        Ok(fs::read(shared.join("identities/bundles").join(file))?)
+        bundle(member)
     };
     let mut epochs = fs::read_dir(vault.join("records"))?
         .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u64>().ok())
@@ -53,16 +56,15 @@ fn load(data: &Path, env: &str) -> Result<Option<(Config, [u8; 32])>> {
         let raw_body = decode_frames(&bytes, 2)?[0];
         let checked = if let Some((r, raw)) = &previous {
             let claimed: sharing::RecordEnvelope = serde_json::from_slice(raw_body)?;
-            sharing::verify_record(Some((r, raw)), &bytes, &bundle(r, &claimed.author)?)?
+            sharing::verify_record(Some((r, raw)), &bytes, &author_bundle(r, &claimed.author)?)?
         } else {
-            let claimed = sharing::anchor_body(raw_body)?;
-            sharing::verify_anchor_record(&bytes, &bundle(&claimed, &claimed.author)?)?
+            sharing::verify_anchor_record(&bytes, &bundle(&sharing::anchor_signer(raw_body)?)?)?
         };
         ensure!(epoch == checked.seq, "invalid record position");
         previous = Some((checked, bytes));
     }
     let (record, _) = previous.context("missing membership records")?;
-    sharing::verify_version(&record, &wire, &bundle(&record, &version.author)?)?;
+    sharing::verify_version(&record, &wire, &author_bundle(&record, &version.author)?)?;
     ensure!(
         version.v == 2 && record.vault_id == binding.id,
         "wrong infrastructure vault"

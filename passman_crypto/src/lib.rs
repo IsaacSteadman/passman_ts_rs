@@ -465,6 +465,15 @@ pub fn leave_verify(record: &[u8], wire: &[u8], author_bundle: &[u8]) -> Result<
     serde_json::to_string(&body).map_err(|e| js_err(e.into()))
 }
 
+/// Fingerprint to look up before verifying a fresh device's first record.
+#[wasm_bindgen]
+pub fn anchor_fingerprint(wire: &[u8]) -> Result<String, JsError> {
+    let frames = sharing::decode_frames(wire, 2).map_err(js_err)?;
+    Ok(sharing::anchor_signer(frames[0])
+        .map_err(js_err)?
+        .fingerprint)
+}
+
 /// The body of a record already checked, as JSON.
 #[wasm_bindgen]
 pub fn record_body(wire: &[u8]) -> Result<String, JsError> {
