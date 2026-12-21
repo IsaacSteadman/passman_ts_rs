@@ -5,6 +5,9 @@
   "author": "Isaac Steadman",
   "license": "MIT",
   "dependencies": {
+    "@zxcvbn-ts/core": "^4.3.0",
+    "@zxcvbn-ts/language-common": "^4.2.0",
+    "@zxcvbn-ts/language-en": "^4.1.2",
     "jsqr": "^1.4.0",
     "less": "^4.4.2",
     "parcel": "^2.16.3",
@@ -35,5 +38,8 @@
     "@playwright/test": "^1.50.0",
     "@simplewebauthn/server": "^14.1.0",
     "@types/chrome": "^0.3.6"
+  },
+  "@parcel/resolver-default": {
+    "packageExports": true
   }
 }

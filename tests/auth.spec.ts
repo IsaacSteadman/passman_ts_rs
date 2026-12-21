@@ -113,3 +113,22 @@ test.describe("Logout flow", () => {
     await expect(page.locator(".pm-app-bar")).toBeVisible();
   });
 });
+
+test("weak master passwords are rejected on registration and change", async ({ page }) => {
+  await page.goto(START);
+  await page.waitForLoadState("networkidle");
+  await page.click("#login .pm-auth-tab:has-text('Register')");
+  await page.fill("#register input[name=username]", "weak-test");
+  await page.fill("#register input[name=new_pass]", "password");
+  await page.fill("#register input[name=confirm_new_pass]", "password");
+  await page.click("#register input[name=submit]");
+  await expect(page.locator("#error-panel")).toContainText("minimum 3/4");
+
+  await login(page);
+  await page.click("details[name='change-password'] summary");
+  await page.fill("#chg-current-pass", "1234");
+  await page.fill("#chg-new-pass", "password");
+  await page.fill("#chg-confirm-pass", "password");
+  await page.click("input[name='submit-chg-pass']");
+  await expect(page.locator("span[name='chg-pass-status']")).toContainText("minimum 3/4");
+});

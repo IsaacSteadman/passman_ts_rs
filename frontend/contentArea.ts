@@ -1,3 +1,4 @@
+import { masterPasswordProblem } from "./masterPassword";
 import {
   accountId,
   forgetAccount,
@@ -1102,6 +1103,11 @@ export function initContentArea(
     }
     if (newPass !== confirmPass) {
       chgPassStatus.textContent = "New passwords do not match.";
+      return;
+    }
+    const problem = masterPasswordProblem(currentUsername, newPass);
+    if (problem) {
+      chgPassStatus.textContent = problem;
       return;
     }
 
