@@ -12,8 +12,8 @@ import {
  * registers its own user.
  */
 const START = "/?server_pass=test";
-const PASSWORD = "correct horse";
-const NEW_PASSWORD = "battery staple";
+const PASSWORD = "correct horse battery staple";
+const NEW_PASSWORD = "plinth sorrel quaver tundra";
 
 function uniqueUsername(): string {
   return `o${Date.now()}${Math.floor(Math.random() * 1e6)}`;

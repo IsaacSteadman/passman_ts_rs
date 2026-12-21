@@ -5,7 +5,7 @@ import { test, expect, type Page, type Response } from "@playwright/test";
  * own user, so they don't depend on (or change) the shared "abcd" account.
  */
 const START = "/?server_pass=test";
-const PASSWORD = "correct horse";
+const PASSWORD = "correct horse battery staple";
 
 function uniqueUsername(): string {
   return `u${Date.now()}${Math.floor(Math.random() * 1e6)}`;

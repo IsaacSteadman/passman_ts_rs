@@ -29,7 +29,7 @@ import {
 const ROOT = path.join(__dirname, "..");
 const SERVER = "http://localhost:8080";
 const SERVER_FROM_EMULATOR = "http://10.0.2.2:8080";
-const PASSWORD = "correct horse";
+const PASSWORD = "correct horse battery staple";
 const APP = "com.firaxite.passman";
 const DEMO = "com.firaxite.passmandemo";
 const RFC_KEY = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";

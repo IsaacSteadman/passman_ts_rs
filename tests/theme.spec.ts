@@ -2,7 +2,7 @@ import { test, expect, type Page } from "@playwright/test";
 
 /** Light and dark appearance: following the device, or chosen on it. */
 const START = "/?server_pass=test";
-const PASSWORD = "correct horse";
+const PASSWORD = "correct horse battery staple";
 
 const LIGHT_BG = "rgb(243, 244, 246)";
 const DARK_BG = "rgb(17, 24, 39)";

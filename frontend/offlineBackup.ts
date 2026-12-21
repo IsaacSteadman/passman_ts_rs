@@ -1,4 +1,5 @@
 import { savingNative, saveLocal } from "./localFile";
+import { passwordProblem, preloadPasswordCheck } from "./passwordStrength";
 import { directBoot } from "./directBoot";
 import { archive_open } from "passman_crypto";
 import { localEditor, deviceCopies, type DeviceCopy } from "./localVault";
@@ -95,6 +96,7 @@ export function initOfflineBackup() {
   document.getElementById("open-offline")!.onclick = () => {
     clear();
     dialog.showModal();
+    preloadPasswordCheck();
     if (draftError) {
       status.textContent =
         "The last automatic draft could not be encrypted. Reopen the last saved copy.";
@@ -153,6 +155,11 @@ export function initOfflineBackup() {
       const index = ++selection;
       if (newPass.value !== repeat.value)
         throw new Error("Passwords do not match.");
+      const problem = await passwordProblem("Offline password", newPass.value);
+      if (problem) {
+        if (index === selection) status.textContent = problem;
+        return;
+      }
       const encrypted = encryptBackup(
         { origin: "standalone", vault: { tables: [], history: [] } },
         newPass.value,

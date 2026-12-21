@@ -5,8 +5,8 @@ import { test, expect, type Page, type Response } from "@playwright/test";
  * / a fingerprint reader. Each test registers its own user.
  */
 const START = "/?server_pass=test";
-const PASSWORD = "correct horse";
-const NEW_PASSWORD = "battery staple";
+const PASSWORD = "correct horse battery staple";
+const NEW_PASSWORD = "plinth sorrel quaver tundra";
 
 function uniqueUsername(): string {
   return `b${Date.now()}${Math.floor(Math.random() * 1e6)}`;

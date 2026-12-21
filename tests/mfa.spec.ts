@@ -3,7 +3,7 @@ import { test, expect, type Page, type Response } from "@playwright/test";
 /** MFA codes in the tables: shown with a countdown, or copied. Uses the
  *  RFC 6238 test key and times, so the codes are known. */
 const START = "/?server_pass=test";
-const PASSWORD = "correct horse";
+const PASSWORD = "correct horse battery staple";
 const RFC_KEY = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"; // "12345678901234567890"
 
 function uniqueUsername(): string {

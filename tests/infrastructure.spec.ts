@@ -55,7 +55,7 @@ issue(SimpleNamespace(env="staging"))
       ).trim();
     }
     const user = "operator";
-    const pass = "correct horse";
+    const pass = "correct horse battery staple";
     async function login() {
       await page.goto(url);
       await page.waitForLoadState("networkidle");

@@ -17,7 +17,7 @@ import path from "node:path";
  */
 const EXTENSION = path.join(__dirname, "../dist-extension/chromium-test");
 const SERVER = "http://localhost:8080";
-const PASSWORD = "correct horse";
+const PASSWORD = "correct horse battery staple";
 
 const test = base.extend<{ context: BrowserContext; worker: Worker }>({
   // eslint-disable-next-line no-empty-pattern
@@ -354,4 +354,15 @@ test("extension opens its bundled offline vault editor without server access", a
   const page = await context.newPage();
   await page.goto(new URL("vault.html", worker.url()).href);
   await expect(page.getByText("Create offline vault")).toBeVisible();
+  // the strength check loads its dictionaries under the extension's CSP
+  for (const pass of ["temp-test", PASSWORD]) {
+    await page.getByPlaceholder("New offline password").fill(pass);
+    await page.getByPlaceholder("Confirm offline password").fill(pass);
+    await page.getByText("Create offline vault").click();
+    if (pass !== PASSWORD)
+      await expect(page.locator("#offline-backup")).toContainText(
+        "Offline password too weak",
+      );
+  }
+  await expect(page.getByText("Add Table")).toBeVisible();
 });

@@ -2,7 +2,7 @@ import { test, expect, type Page, type Response } from "@playwright/test";
 
 /** Auto-lock: after being idle, and when the app is hidden. */
 const START = "/?server_pass=test";
-const PASSWORD = "correct horse";
+const PASSWORD = "correct horse battery staple";
 
 function uniqueUsername(): string {
   return `l${Date.now()}${Math.floor(Math.random() * 1e6)}`;

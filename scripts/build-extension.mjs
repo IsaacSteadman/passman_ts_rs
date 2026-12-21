@@ -70,11 +70,16 @@ execFileSync(
   ],
   { cwd: root, stdio: "inherit" },
 );
+// The password strength dictionaries are a separate chunk, which Parcel's
+// loader adds as a script from the extension itself
 const vaultFiles = await readdir(build);
 if (
   !vaultFiles.includes("vault.js") ||
   vaultFiles.some(
-    (f) => f.endsWith(".js") && !files.includes(f) && f !== "vault.js",
+    (f) =>
+      f.endsWith(".js") &&
+      !files.includes(f) &&
+      !/^(vault|passwordEstimator\.[0-9a-f]+)\.js$/.test(f),
   )
 )
   throw new Error("Unexpected offline editor bundles");

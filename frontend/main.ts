@@ -1,4 +1,4 @@
-import { masterPasswordProblem } from "./masterPassword";
+import { passwordProblem } from "./passwordStrength";
 import { initOfflineBackup } from "./offlineBackup";
 import { initOneDriveGuide } from "./oneDriveGuide";
 import {
@@ -260,7 +260,9 @@ document.addEventListener("DOMContentLoaded", async () => {
       errorPanel.textContent = "Password cannot be empty.";
       return;
     }
-    const problem = await masterPasswordProblem(username, password);
+    const problem = await passwordProblem("Master password", password, [
+      username,
+    ]);
     if (problem) {
       errorPanel.textContent = problem;
       return;

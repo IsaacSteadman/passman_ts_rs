@@ -122,7 +122,7 @@ test("weak master passwords are rejected on registration and change", async ({ p
   await page.fill("#register input[name=new_pass]", "password");
   await page.fill("#register input[name=confirm_new_pass]", "password");
   await page.click("#register input[name=submit]");
-  await expect(page.locator("#error-panel")).toContainText("minimum 3/4");
+  await expect(page.locator("#error-panel")).toContainText("minimum 4/4");
 
   await login(page);
   await page.click("details[name='change-password'] summary");
@@ -130,5 +130,5 @@ test("weak master passwords are rejected on registration and change", async ({ p
   await page.fill("#chg-new-pass", "password");
   await page.fill("#chg-confirm-pass", "password");
   await page.click("input[name='submit-chg-pass']");
-  await expect(page.locator("span[name='chg-pass-status']")).toContainText("minimum 3/4");
+  await expect(page.locator("span[name='chg-pass-status']")).toContainText("minimum 4/4");
 });

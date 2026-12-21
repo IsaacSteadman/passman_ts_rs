@@ -11,7 +11,7 @@ import { createPasskey, encodePasskey } from "../frontend/passkeys";
 /** Import & Export: backups, unencrypted exports and CSV files from other
  *  password managers. Each test registers its own users. */
 const START = "/?server_pass=test";
-const PASSWORD = "correct horse";
+const PASSWORD = "correct horse battery staple";
 const BACKUP_PASSWORD = "backup staple";
 
 function uniqueUsername(): string {

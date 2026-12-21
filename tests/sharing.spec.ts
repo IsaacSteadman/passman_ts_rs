@@ -8,7 +8,7 @@ import { test, expect, type Browser, type Page } from "@playwright/test";
  * its own users.
  */
 const START = "/?server_pass=test";
-const PASSWORD = "correct horse";
+const PASSWORD = "correct horse battery staple";
 
 function uniqueUsername(): string {
   return `s${Date.now()}${Math.floor(Math.random() * 1e6)}`;

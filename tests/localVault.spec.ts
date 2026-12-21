@@ -23,8 +23,12 @@ test("offline device vault, file roundtrip and owner signature interoperate with
     await page.context().setOffline(true);
     await page.click("#open-offline");
     const box = page.locator("#offline-backup");
-    await box.getByPlaceholder("New offline password").fill("offline-test");
-    await box.getByPlaceholder("Confirm offline password").fill("offline-test");
+    await box
+      .getByPlaceholder("New offline password")
+      .fill("offline quartz meadow lantern");
+    await box
+      .getByPlaceholder("Confirm offline password")
+      .fill("offline quartz meadow lantern");
     await box.getByText("Create offline vault").click();
     await box.getByText("Add Table").click();
     await box.locator(".pm-card-name").fill("My secrets");
@@ -55,7 +59,9 @@ test("offline device vault, file roundtrip and owner signature interoperate with
     await box.getByText("Close backup").click();
     await page.click("#open-offline");
     await box.getByText("Open device vault · Test").click();
-    await box.locator("[name=offline-pass]").fill("offline-test");
+    await box
+      .locator("[name=offline-pass]")
+      .fill("offline quartz meadow lantern");
     await box.getByText("Unlock offline").click();
     await expect(box.locator(".pm-card-name")).toHaveText("My secrets");
     await box.getByText(/Release signing ·/).click();
@@ -84,7 +90,9 @@ test("offline device vault, file roundtrip and owner signature interoperate with
     await box.getByText("Close backup").click();
     await page.click("#open-offline");
     await box.locator("input[type=file]").setInputFiles(path);
-    await box.locator("[name=offline-pass]").fill("offline-test");
+    await box
+      .locator("[name=offline-pass]")
+      .fill("offline quartz meadow lantern");
     await box.getByText("Unlock offline").click();
     await expect(box.locator(".pm-card-name")).toHaveText("My secrets");
   } finally {
@@ -103,17 +111,21 @@ test("a stale device copy cannot overwrite a newer encrypted save", async ({
     await current.click("#open-offline");
     const dialog = current.locator("#offline-backup");
     if (current === page) {
-      await dialog.getByPlaceholder("New offline password").fill("local-only");
+      await dialog
+        .getByPlaceholder("New offline password")
+        .fill("local cobalt fennel harbor");
       await dialog
         .getByPlaceholder("Confirm offline password")
-        .fill("local-only");
+        .fill("local cobalt fennel harbor");
       await dialog.getByText("Create offline vault").click();
       await dialog.getByPlaceholder("Device vault name").fill("Independent");
       await dialog.getByText("Save on device").click();
       await expect(dialog).toContainText("Encrypted copy saved");
     } else {
       await dialog.getByText("Open device vault · Independent").click();
-      await dialog.locator("[name=offline-pass]").fill("local-only");
+      await dialog
+        .locator("[name=offline-pass]")
+        .fill("local cobalt fennel harbor");
       await dialog.getByText("Unlock offline").click();
       await expect(dialog.getByText("Save on device")).toBeVisible();
     }
@@ -128,6 +140,19 @@ test("a stale device copy cannot overwrite a newer encrypted save", async ({
   }
 });
 
+test("a weak offline password is refused", async ({ page }) => {
+  await page.goto("/");
+  await page.waitForLoadState("networkidle");
+  await page.click("#open-offline");
+  const box = page.locator("#offline-backup");
+  await box.getByPlaceholder("New offline password").fill("temp-test");
+  await box.getByPlaceholder("Confirm offline password").fill("temp-test");
+  await box.getByText("Create offline vault").click();
+  await expect(box).toContainText("Offline password too weak");
+  await expect(box).toContainText("minimum 4/4");
+  await expect(box.getByText("Add Table")).toHaveCount(0);
+});
+
 test("repeated Escape keeps edits and auto-lock preserves an encrypted draft", async ({
   page,
 }) => {
@@ -135,8 +160,12 @@ test("repeated Escape keeps edits and auto-lock preserves an encrypted draft", a
   await page.waitForLoadState("networkidle");
   await page.click("#open-offline");
   const box = page.locator("#offline-backup");
-  await box.getByPlaceholder("New offline password").fill("temp-test");
-  await box.getByPlaceholder("Confirm offline password").fill("temp-test");
+  await box
+    .getByPlaceholder("New offline password")
+    .fill("temporary walnut glacier piano");
+  await box
+    .getByPlaceholder("Confirm offline password")
+    .fill("temporary walnut glacier piano");
   await box.getByText("Create offline vault").click();
   await box.getByText("Add Table").click();
   for (let i = 0; i < 2; i++) {
@@ -151,7 +180,9 @@ test("repeated Escape keeps edits and auto-lock preserves an encrypted draft", a
   await expect(box).toBeHidden();
   await page.click("#open-offline");
   await box.getByText(/Open device vault · Unsaved/).click();
-  await box.locator("[name=offline-pass]").fill("temp-test");
+  await box
+    .locator("[name=offline-pass]")
+    .fill("temporary walnut glacier piano");
   await box.getByText("Unlock offline").click();
   await expect(box.locator(".pm-card-name")).toHaveText("Uncommitted");
 });
@@ -170,8 +201,12 @@ test("a blocked device store leaves an encrypted draft download", async ({
   await page.waitForLoadState("networkidle");
   await page.click("#open-offline");
   const box = page.locator("#offline-backup");
-  await box.getByPlaceholder("New offline password").fill("temp-test");
-  await box.getByPlaceholder("Confirm offline password").fill("temp-test");
+  await box
+    .getByPlaceholder("New offline password")
+    .fill("temporary walnut glacier piano");
+  await box
+    .getByPlaceholder("Confirm offline password")
+    .fill("temporary walnut glacier piano");
   await box.getByText("Create offline vault").click();
   await box.getByText("Add Table").click();
   await box.locator(".pm-card-name").fill("Draft table");
@@ -184,7 +219,9 @@ test("a blocked device store leaves an encrypted draft download", async ({
   const path = await (await download).path();
   expect(await readFile(path, "utf8")).not.toContain("Draft table");
   await box.locator("input[type=file]").setInputFiles(path);
-  await box.locator("[name=offline-pass]").fill("temp-test");
+  await box
+    .locator("[name=offline-pass]")
+    .fill("temporary walnut glacier piano");
   await box.getByText("Unlock offline").click();
   await expect(box.locator(".pm-card-name")).toHaveText("Draft table");
 });
