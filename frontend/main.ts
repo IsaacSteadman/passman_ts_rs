@@ -1,3 +1,4 @@
+import { currentFormat } from "./vaultFormat";
 import { passwordProblem } from "./passwordStrength";
 import { initOfflineBackup } from "./offlineBackup";
 import { initOneDriveGuide } from "./oneDriveGuide";
@@ -284,7 +285,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 
     const { blob } = sealVault(
       encryptionKey,
-      { tables: [], history: [] },
+      { ...currentFormat, tables: [], history: [] },
       null,
     );
 

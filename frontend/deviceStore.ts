@@ -1,3 +1,4 @@
+import { currentFormat, type VaultFormat, checkVault } from "./vaultFormat";
 // Accounts remembered on this device, kept in IndexedDB. Nothing here is
 // synced to the server or between devices. The vault blobs are encrypted with
 // the account's encryption key, exactly like the copy on the server; the
@@ -13,7 +14,7 @@ export interface RememberedAccount {
   lastUsed: number;
 }
 
-export interface CachedVault {
+export interface CachedVault extends VaultFormat {
   id: string;
   /** The vault as last downloaded from or saved to the server. It is the
    *  base for merging this device's unsaved changes. */
@@ -28,7 +29,7 @@ export interface CachedVault {
  *  opened and changed offline. Records and versions are as signed by their
  *  authors (and were checked before being stored); unsaved changes are
  *  encrypted with the key of the epoch they were made in. */
-export interface CachedSharedVault {
+export interface CachedSharedVault extends VaultFormat {
   /** `sharedVaultCacheId(account, vaultId)` */
   id: string;
   account: string;
@@ -148,10 +149,50 @@ export async function getVault(id: string): Promise<CachedVault | undefined> {
   );
 }
 
-export async function putVault(vault: CachedVault): Promise<void> {
-  await transaction([VAULTS], "readwrite", (tx) => {
-    tx.objectStore(VAULTS).put(vault);
-  });
+// Check the stored envelope inside the write transaction as another tab
+// may have upgraded it since unlock. Carry its extra fields forward.
+function putCache(
+  store: string,
+  vault:
+    | Omit<CachedVault, keyof VaultFormat>
+    | Omit<CachedSharedVault, keyof VaultFormat>,
+) {
+  return openDb().then(
+    (db) =>
+      new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(store, "readwrite");
+        const records = tx.objectStore(store);
+        const request = records.get(vault.id);
+        tx.oncomplete = () => resolve();
+        tx.onabort = () => reject(tx.error);
+        request.onsuccess = () => {
+          const previous = request.result as
+            CachedVault | CachedSharedVault | undefined;
+          try {
+            if (previous) checkVault(previous, true);
+            const next = { ...previous, ...vault, ...currentFormat };
+            if (
+              previous &&
+              "pending" in previous &&
+              previous.pending &&
+              "pending" in next &&
+              next.pending
+            )
+              next.pending = { ...previous.pending, ...next.pending };
+            records.put(next);
+          } catch (error) {
+            reject(error);
+            tx.abort();
+          }
+        };
+      }),
+  );
+}
+
+export async function putVault(
+  vault: Omit<CachedVault, keyof VaultFormat>,
+): Promise<void> {
+  await putCache(VAULTS, vault);
 }
 
 export async function getUnlockKey<T extends StoredUnlockKey>(
@@ -189,10 +230,10 @@ export async function listSharedVaults(
   return vaults ?? [];
 }
 
-export async function putSharedVault(vault: CachedSharedVault): Promise<void> {
-  await transaction([SHARED_VAULTS], "readwrite", (tx) => {
-    tx.objectStore(SHARED_VAULTS).put(vault);
-  });
+export async function putSharedVault(
+  vault: Omit<CachedSharedVault, keyof VaultFormat>,
+): Promise<void> {
+  await putCache(SHARED_VAULTS, vault);
 }
 
 export async function deleteSharedVault(id: string): Promise<void> {

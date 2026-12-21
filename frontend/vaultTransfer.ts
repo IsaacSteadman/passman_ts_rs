@@ -1,3 +1,4 @@
+import { checkVault, forWrite } from "./vaultFormat";
 import { boot_check_policy, boot_signing_public } from "passman_crypto";
 import { identityBundle } from "./sharingCrypto";
 // Moving tables in and out of the vault: encrypted backups, unencrypted
@@ -97,6 +98,7 @@ export function validateMachines(machines: BootMachine[]): void {
 }
 
 function checkSnapshot(v: VaultRoot): void {
+  checkVault(v);
   if (
     !Array.isArray(v.tables) ||
     !Array.isArray(v.history) ||
@@ -196,6 +198,11 @@ export function sealSnapshot(
         version: 1,
         mode,
         ...snapshot,
+        vault: forWrite(snapshot.vault),
+        shared: snapshot.shared?.map((item) => ({
+          ...item,
+          vault: forWrite(item.vault),
+        })),
         edited: new Date().toISOString(),
       }),
     ),

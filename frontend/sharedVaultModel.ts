@@ -1,3 +1,9 @@
+import {
+  currentFormat,
+  classifyVault,
+  checkVault,
+  forWrite,
+} from "./vaultFormat";
 // Shared vaults without the UI: downloading and checking member list records
 // and versions, saving with conflict checks, starting a new epoch (with a new
 // key) when a manager changes the member list, and keeping vaults on the
@@ -262,7 +268,7 @@ function mergeContent(
       : remote.minHistory;
   const content: sc.SharedContent = {
     name,
-    tables: merged.tables,
+    ...merged,
     boot: merged.boot,
     history: merged.history,
   };
@@ -334,6 +340,7 @@ export class SharedVault {
 
   canWrite(): boolean {
     return (
+      classifyVault(this.data) === "writable" &&
       !this.pending &&
       !this.disconnected &&
       (this.me?.write ?? false) &&
@@ -343,6 +350,7 @@ export class SharedVault {
 
   canManage(): boolean {
     return (
+      classifyVault(this.data) === "writable" &&
       !this.pending &&
       !this.disconnected &&
       (this.me?.manage ?? false) &&
@@ -411,7 +419,12 @@ export class SharedVault {
       [me],
       new Map([[username, own]]),
     );
-    const content: sc.SharedContent = { name, tables: [], history: [] };
+    const content: sc.SharedContent = {
+      ...currentFormat,
+      name,
+      tables: [],
+      history: [],
+    };
     if (enrollment) {
       const { signer } = await (
         await client.ok("GET", "/infrastructure/enrollment")
@@ -498,6 +511,7 @@ export class SharedVault {
     client: SharingClient,
     cached: CachedSharedVault,
   ): SharedVault {
+    checkVault(cached, true);
     const records = cached.records.map((wire) => ({
       wire,
       body: sc.unverifiedRecordBody(wire),
@@ -520,6 +534,7 @@ export class SharedVault {
       wire,
       ...sc.decryptVersion(wire, keysFor(syncedEpoch)),
     };
+    if (cached.pending) checkVault(synced.content, true);
     const data = cached.pending
       ? sc.decryptPending(keysFor(cached.pending.epoch), cached.pending.blob)
       : structuredClone(synced.content);
@@ -643,6 +658,12 @@ export class SharedVault {
 
   /** Merges `latest` (the server's version) into this session's changes. */
   private adopt(latest: Synced): void {
+    if (!this.hasUnsavedChanges()) {
+      this.synced = latest;
+      this.data = structuredClone(latest.content);
+      return;
+    }
+    checkVault(latest.content, true);
     const { merged, conflicts } = mergeContent(
       this.synced.content,
       this.data,
@@ -791,6 +812,7 @@ export class SharedVault {
 
   /** Records a change made in the tables and saves it. */
   record(entry: HistoryEntry): Promise<void> {
+    checkVault(this.data, true);
     this.data.history.push(entry);
     if (this.data.history.length > HISTORY_LIMIT)
       this.data.history.splice(0, this.data.history.length - HISTORY_LIMIT);
@@ -800,11 +822,13 @@ export class SharedVault {
   /** Removes entries from the current epoch's history and saves (past
    *  epochs' archived history can't be changed). */
   deleteHistory(entries: HistoryEntry[]): Promise<void> {
+    checkVault(this.data, true);
     this.data.history = withoutEntries(this.data.history, entries);
     return this.save();
   }
 
   save(): Promise<void> {
+    checkVault(this.data, true);
     this.persist();
     return this.enqueue(async () => {
       await this.saveNow();
@@ -876,7 +900,7 @@ export class SharedVault {
       if (plan.trimmedEntries > 0)
         this.data.history.splice(0, plan.trimmedEntries);
       const username = this.client.username();
-      const content = structuredClone(this.data);
+      const content = structuredClone(forWrite(this.data));
       const wire = sc.sealVersion(
         this.client.identitySecret(),
         {
@@ -900,6 +924,7 @@ export class SharedVault {
         },
       );
       if (response.ok) {
+        this.data.format = content.format;
         this.synced = {
           wire,
           body: sc.unverifiedVersionBody(wire),
@@ -990,7 +1015,7 @@ export class SharedVault {
       // the tables exactly as they are, re-encrypted; the new epoch starts
       // its own history
       const content: sc.SharedContent = {
-        name: this.synced.content.name,
+        ...this.synced.content,
         infrastructure: this.synced.content.infrastructure
           ? { ...this.synced.content.infrastructure, changes: [] }
           : undefined,

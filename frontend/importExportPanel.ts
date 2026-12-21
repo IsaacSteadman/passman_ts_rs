@@ -1,3 +1,4 @@
+import { currentFormat, classifyVault, readOnlyMessage } from "./vaultFormat";
 // The Import & Export section: encrypted backups, unencrypted exports and
 // importing files (see vaultTransfer.ts).
 
@@ -104,6 +105,7 @@ export function initImportExportPanel(
         form.getAll("machine").includes(m.policy.machineId),
       ) ?? [];
     return {
+      ...currentFormat,
       tables: v.tables.filter((t) => form.getAll("table").includes(t.id)),
       history: [],
       boot: { machines },
@@ -383,7 +385,7 @@ export function initImportExportPanel(
         (needsUser ? importUser : importPass).focus();
       } else {
         showPreview(
-          { vault: { tables: source.tables, history: [] } },
+          { vault: { ...currentFormat, tables: source.tables, history: [] } },
           source.warnings,
         );
       }
@@ -417,6 +419,13 @@ export function initImportExportPanel(
     if (pending == null || current == null) return;
     const form = new FormData(importForm);
     const { vault } = pending;
+    if (
+      classifyVault(vault) !== "writable" ||
+      pending.shared?.some((s) => classifyVault(s.vault) !== "writable")
+    ) {
+      importStatus.textContent = readOnlyMessage;
+      return;
+    }
     if (form.has("restore")) {
       if (
         current.tables.length ||

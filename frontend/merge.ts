@@ -384,9 +384,11 @@ function mergeBoot(
   const l = byId(local);
   const r = byId(remote);
   const ids = [
-    ...new Set([...(remote?.machines ?? []), ...(local?.machines ?? [])].map(
-      (m) => m.policy.machineId,
-    )),
+    ...new Set(
+      [...(remote?.machines ?? []), ...(local?.machines ?? [])].map(
+        (m) => m.policy.machineId,
+      ),
+    ),
   ];
   const machines: BootMachine[] = [];
   for (const id of ids) {
@@ -436,6 +438,9 @@ export function mergeVaults(
   ).map((id) => mergeTable(b.get(id), l.get(id), r.get(id), conflicts));
 
   const merged: VaultRoot = {
+    format: remote.format,
+    readVersion: remote.readVersion,
+    writeVersion: remote.writeVersion,
     tables,
     history: mergeHistory(base.history, local.history, remote.history),
   };

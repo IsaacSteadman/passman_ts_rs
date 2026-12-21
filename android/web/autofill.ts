@@ -1,3 +1,9 @@
+import {
+  classifyVault,
+  forWrite,
+  readOnlyMessage,
+  VaultFormatError,
+} from "../../frontend/vaultFormat";
 // The Android app's autofill screen. When the user picks Passman in a login
 // form of another app or a browser, Android opens this (AutofillActivity) to
 // unlock an account remembered on this device and fill a login; after a form
@@ -193,6 +199,7 @@ async function finishUnlock(result: LoginResult | string): Promise<void> {
   passwordInput.value = "";
   setStatus("");
   ownVault = structuredClone(result.pending ?? result.synced.data);
+  if (classifyVault(ownVault) === "read-only") setStatus(readOnlyMessage);
   logins = loginsIn(ownVault.tables, { kind: "own" });
   const sharing = ownVault.sharing;
   if (sharing != null) {
@@ -212,7 +219,8 @@ async function finishUnlock(result: LoginResult | string): Promise<void> {
         const vault = SharedVault.fromCache(client, cached);
         // invitations aren't used until accepted
         if (vault.pending) continue;
-        if (sharing.accepted) sharing.accepted[vault.id] = vault.checkpoint();
+        if (sharing.accepted && classifyVault(ownVault) === "writable")
+          sharing.accepted[vault.id] = vault.checkpoint();
         unverified.set(vault.id, vault.unverifiedManagers(sharing.contacts));
         logins.push(
           ...loginsIn(vault.data.tables, {
@@ -524,6 +532,8 @@ async function saveOwnVault(
   const current = account;
   if (result == null || current == null)
     return { ok: false, message: "Locked." };
+  if (classifyVault(ownVault) !== "writable")
+    return { ok: false, message: readOnlyMessage };
   if (result.keysChanged) return PASSWORD_CHANGED;
   const key = result.encryptionKey;
   const keepOnDevice = async (data: VaultRoot) => {
@@ -534,7 +544,7 @@ async function saveOwnVault(
       syncedLastModified: result.synced.lastModified,
       pendingBlob: encryptBlob(
         key,
-        new TextEncoder().encode(JSON.stringify(data)),
+        new TextEncoder().encode(JSON.stringify(forWrite(data))),
       ),
     });
     result.pending = data;
@@ -548,6 +558,8 @@ async function saveOwnVault(
   }
   for (let attempt = 0; attempt < 3; attempt++) {
     const base = result.synced.data;
+    if (classifyVault(base) !== "writable")
+      return { ok: false, message: readOnlyMessage };
     // The unlocked copy includes checkpoints from verified cached vaults.
     const changed = structuredClone(ownVault ?? base);
     change(changed);
@@ -581,7 +593,9 @@ async function saveOwnVault(
       let latestData: VaultRoot;
       try {
         latestData = decodeVault(key, latest.blob);
-      } catch {
+      } catch (e) {
+        if (e instanceof VaultFormatError)
+          return { ok: false, message: e.message };
         return PASSWORD_CHANGED;
       }
       try {

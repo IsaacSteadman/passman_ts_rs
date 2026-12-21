@@ -1,3 +1,4 @@
+import { checkVault, forWrite, VaultFormatError } from "./vaultFormat";
 import {
   accountId,
   getAccount,
@@ -53,6 +54,7 @@ export function decodeVault(
   const parsed = JSON.parse(
     new TextDecoder().decode(plaintext),
   ) as Partial<VaultRoot> | null;
+  checkVault(parsed);
   if (!Array.isArray(parsed?.tables) || !Array.isArray(parsed.history))
     throw new Error("Unsupported or damaged vault.");
   return parsed as VaultRoot;
@@ -96,8 +98,9 @@ export function sealVault(
   data: VaultRoot,
   base: VaultRoot | null,
 ): { blob: Uint8Array<ArrayBuffer>; saved: VaultRoot } {
+  if (base) checkVault(base, true);
   const revision = Math.max(data.revision ?? 0, base?.revision ?? 0) + 1;
-  const saved: VaultRoot = { ...data, revision };
+  const saved: VaultRoot = { ...forWrite(data), revision };
   const json = JSON.stringify(saved);
   return {
     blob: encryptBlob(encryptionKey, new TextEncoder().encode(json)),
@@ -190,15 +193,22 @@ function decodeCached(
   encryptionKey: Uint8Array,
   cached: CachedVault,
 ): { synced: SyncedVault; pending: VaultRoot | null } {
+  checkVault(cached, true);
+  const data = decodeVault(encryptionKey, cached.syncedBlob);
+  const pending =
+    cached.pendingBlob && decodeVault(encryptionKey, cached.pendingBlob);
+  if (pending) {
+    checkVault(data, true);
+    checkVault(pending, true);
+  }
   return {
     synced: {
-      data: decodeVault(encryptionKey, cached.syncedBlob),
+      data,
       blob: cached.syncedBlob,
       etag: cached.syncedEtag,
       lastModified: cached.syncedLastModified,
     },
-    pending:
-      cached.pendingBlob && decodeVault(encryptionKey, cached.pendingBlob),
+    pending,
   };
 }
 
@@ -256,7 +266,8 @@ export async function unlockWithKeys(
         fromCache: true,
         keysChanged: false,
       };
-    } catch {
+    } catch (e) {
+      if (e instanceof VaultFormatError) return e.message;
       // a wrong password, or the password was changed in another session:
       // only the server can tell which
     }

@@ -1,3 +1,4 @@
+import { currentFormat, classifyVault, readOnlyMessage } from "./vaultFormat";
 import { savingNative, saveLocal } from "./localFile";
 import { passwordProblem, preloadPasswordCheck } from "./passwordStrength";
 import { directBoot } from "./directBoot";
@@ -161,7 +162,10 @@ export function initOfflineBackup() {
         return;
       }
       const encrypted = encryptBackup(
-        { origin: "standalone", vault: { tables: [], history: [] } },
+        {
+          origin: "standalone",
+          vault: { ...currentFormat, tables: [], history: [] },
+        },
         newPass.value,
         "password",
       );
@@ -430,7 +434,13 @@ export function initOfflineBackup() {
       view.replaceChildren(display);
       status.textContent =
         "Read-only backup. Closes after five minutes or when you leave the app. Direct boot approval is available in the Android app.";
-      if (snapshot.origin === "standalone") displayEditor();
+      if (
+        [snapshot.vault, ...(snapshot.shared ?? []).map((s) => s.vault)].some(
+          (v) => classifyVault(v) !== "writable",
+        )
+      )
+        status.textContent = readOnlyMessage;
+      else if (snapshot.origin === "standalone") displayEditor();
       else {
         status.textContent =
           (snapshot.origin === "detached"

@@ -1,3 +1,4 @@
+import { classifyVault, forWrite, readOnlyMessage } from "./vaultFormat";
 import { passwordProblem } from "./passwordStrength";
 import {
   accountId,
@@ -22,12 +23,7 @@ import {
   sealVault,
 } from "./loginArea";
 import { renderHistoryList } from "./historyList";
-import {
-  mergeVaults,
-  valuesEqual,
-  vaultsEqual,
-  withoutEntries,
-} from "./merge";
+import { mergeVaults, valuesEqual, vaultsEqual, withoutEntries } from "./merge";
 import {
   type VaultRoot,
   type PassTableData,
@@ -189,7 +185,7 @@ export function initContentArea(
     const pendingBlob = hasUnsavedChanges()
       ? encryptBlob(
           currentEncryptionKey,
-          new TextEncoder().encode(JSON.stringify(currentData)),
+          new TextEncoder().encode(JSON.stringify(forWrite(currentData))),
         )
       : null;
     return putVault({
@@ -273,6 +269,14 @@ export function initContentArea(
    *  the merge found conflicts. */
   function mergeWith(latest: SyncedVault): boolean {
     if (currentData == null || baseData == null) return false;
+    if (!hasUnsavedChanges()) {
+      adoptServerVersion(structuredClone(latest.data), latest);
+      return true;
+    }
+    if (classifyVault(latest.data) !== "writable") {
+      statSpan.textContent = readOnlyMessage;
+      return false;
+    }
     const { merged, conflicts } = mergeVaults(
       baseData,
       currentData,
@@ -334,6 +338,7 @@ export function initContentArea(
   }
 
   async function saveVault(): Promise<void> {
+    if (classifyVault(currentData) !== "writable") return;
     // stored on the device first, so the change survives the app being closed
     // or the save failing
     void persistState();
@@ -362,6 +367,7 @@ export function initContentArea(
 
         statSpan.textContent = "Saving…";
         try {
+          if (classifyVault(currentData) !== "writable") return;
           checkpointAccepted();
           const { blob, saved } = sealVault(
             currentEncryptionKey,
@@ -413,7 +419,10 @@ export function initContentArea(
           currentLastModified = response.headers.get("Last-Modified");
           baseData = saved;
           baseBlob = blob;
-          currentData.revision = saved.revision;
+          Object.assign(currentData, {
+            format: saved.format,
+            revision: saved.revision,
+          });
           void persistState();
           statSpan.textContent = currentLastModified
             ? `Last saved: ${currentLastModified}`
@@ -786,7 +795,7 @@ export function initContentArea(
 
   /** Removes entries from the history and saves. */
   async function deleteHistoryEntries(entries: HistoryEntry[]): Promise<void> {
-    if (!currentData) return;
+    if (!currentData || callbacks.readOnly) return;
     currentData.history = withoutEntries(currentData.history, entries);
     refreshHistoryViews();
     await saveVault();
@@ -808,8 +817,8 @@ export function initContentArea(
   function fillHistoryList(list: HTMLElement): void {
     renderHistoryList(list, {
       entries: currentData?.history ?? [],
-      onDelete: deleteHistoryEntries,
-      onRevert: revertHistoryEntry,
+      onDelete: callbacks.readOnly ? undefined : deleteHistoryEntries,
+      onRevert: callbacks.readOnly ? undefined : revertHistoryEntry,
     });
   }
 
@@ -878,7 +887,7 @@ export function initContentArea(
       return Promise.resolve();
     },
     onAction: async (entry: HistoryEntry) => {
-      if (!currentData) return;
+      if (!currentData || callbacks.readOnly) return;
       currentData.history.push(entry);
       if (currentData.history.length > 100)
         currentData.history.splice(0, currentData.history.length - 100);
@@ -900,6 +909,14 @@ export function initContentArea(
     renderedTables = [];
     showSavedStatus();
 
+    callbacks.readOnly = classifyVault(currentData) !== "writable";
+    saveButton.disabled = chgPassSubmit.disabled = callbacks.readOnly;
+    if (callbacks.readOnly) {
+      const banner = document.createElement("p");
+      banner.setAttribute("role", "status");
+      banner.textContent = readOnlyMessage;
+      dataDiv.append(banner);
+    }
     currentData.tables.forEach((table) => {
       const tableDiv = document.createElement("div");
       renderPassTable(table, tableDiv, callbacks, () => {
@@ -956,7 +973,7 @@ export function initContentArea(
         tableName: table.name,
       });
     });
-    dataDiv.appendChild(addButton);
+    if (!callbacks.readOnly) dataDiv.appendChild(addButton);
 
     // ── History panel ───────────────────────────────────────────────────────
     const details = document.createElement("details");
@@ -1147,6 +1164,10 @@ export function initContentArea(
             "Load the latest version of the vault (see above), then try again.";
           return;
         }
+        if (classifyVault(currentData) !== "writable") {
+          chgPassStatus.textContent = readOnlyMessage;
+          return;
+        }
         chgPassStatus.textContent = "Encrypting…";
         checkpointAccepted();
         const { blob, saved } = sealVault(
@@ -1194,7 +1215,10 @@ export function initContentArea(
         currentLastModified = response.headers.get("Last-Modified");
         baseData = saved;
         baseBlob = blob;
-        currentData.revision = saved.revision;
+        Object.assign(currentData, {
+          format: saved.format,
+          revision: saved.revision,
+        });
         // re-encrypts this device's copy with the new key
         void persistState();
         void keysChanged();
@@ -1498,7 +1522,7 @@ export function initContentArea(
 
   return {
     getCurrentData(): VaultRoot | null {
-      return currentData;
+      return callbacks.readOnly ? null : currentData;
     },
 
     suspendAutoLock(task: () => Promise<void>): Promise<void> {
@@ -1525,7 +1549,7 @@ export function initContentArea(
     },
 
     async setSharing(sharing: SharingData): Promise<boolean> {
-      if (currentData == null) return false;
+      if (currentData == null || callbacks.readOnly) return false;
       currentData.sharing = structuredClone(sharing);
       checkpointAccepted();
       const expected = structuredClone(currentData.sharing);
@@ -1538,10 +1562,10 @@ export function initContentArea(
     },
 
     async setBoot(boot: BootData): Promise<boolean> {
-      if (currentData == null) return false;
+      if (currentData == null || callbacks.readOnly) return false;
       currentData.boot = structuredClone(boot);
       await saveVault();
-      return valuesEqual(baseData?.boot, boot);
+      return valuesEqual(baseData?.boot?.machines, boot.machines);
     },
 
     getSavedBoot(): BootData | null {
@@ -1553,7 +1577,7 @@ export function initContentArea(
     },
 
     async recordChanges(entries: HistoryEntry[]): Promise<void> {
-      if (!currentData) return;
+      if (!currentData || callbacks.readOnly) return;
       currentData.history.push(...entries);
       if (currentData.history.length > 100)
         currentData.history.splice(0, currentData.history.length - 100);

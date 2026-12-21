@@ -1,3 +1,4 @@
+import { type VaultFormat } from "./vaultFormat";
 import {
   type KeyCellType,
   isKeyCellType,
@@ -157,7 +158,7 @@ export type BootMachine = {
 
 export type BootData = { machines: BootMachine[] };
 
-export type VaultRoot = {
+export type VaultRoot = VaultFormat & {
   tables: PassTableData[];
   history: HistoryEntry[];
   /** Only in a user's own vault, once they've set up sharing. */
@@ -427,8 +428,7 @@ function renderPasswordEdit(td: HTMLTableCellElement, data: PasswordCellData) {
 
   const input = document.createElement("input");
   input.type = data.type === "mfa-key" ? "text" : "password";
-  input.value =
-    passkey || isKeyCellType(data.type) ? "" : data.value;
+  input.value = passkey || isKeyCellType(data.type) ? "" : data.value;
 
   const errorSpan = document.createElement("span");
   errorSpan.className = "pm-field-error";
@@ -451,7 +451,8 @@ function renderPasswordEdit(td: HTMLTableCellElement, data: PasswordCellData) {
       input.type = "password";
       errorSpan.textContent = "";
     }
-    for (const [keyType, editor] of keyEditors) editor.hidden = keyType !== type;
+    for (const [keyType, editor] of keyEditors)
+      editor.hidden = keyType !== type;
     if (isKeyCellType(type) && !keyEditors.has(type)) {
       const { element } = keyCellEditor(
         type,

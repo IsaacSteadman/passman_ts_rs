@@ -1,4 +1,9 @@
-import {initOneDriveGuide} from "../frontend/oneDriveGuide";
+import {
+  classifyVault,
+  readOnlyMessage,
+  VaultFormatError,
+} from "../frontend/vaultFormat";
+import { initOneDriveGuide } from "../frontend/oneDriveGuide";
 // The extension's popup: unlocks the account on the user's Passman server,
 // lists the logins for the current tab's site (and finds others), fills them
 // into the page, and saves new ones in the user's own vault. Logins from
@@ -192,10 +197,12 @@ async function refresh(): Promise<void> {
     return;
   }
   if (download.etag !== current.etag) {
-    const latest = decodeVault(key(), download.blob);
+    let latest: VaultRoot;
     try {
+      latest = decodeVault(key(), download.blob);
       checkNotOlder(latest, vault);
     } catch (e) {
+      if (e instanceof VaultFormatError) return lock(e.message);
       if (!(e instanceof RollbackError)) throw e;
       setStatus(`⚠ Not updated: ${e.message}.`);
       return;
@@ -412,6 +419,8 @@ function showUnlocked(): void {
 let stopTimers: (() => void)[] = [];
 
 function render(): void {
+  saveDetails.hidden = page == null || classifyVault(vault) !== "writable";
+  if (classifyVault(vault) === "read-only") setStatus(readOnlyMessage);
   if (session == null || vault == null) return;
   for (const stop of stopTimers) stop();
   stopTimers = [];
@@ -662,6 +671,7 @@ async function saveVault(change: (data: VaultRoot) => string): Promise<string> {
   for (let attempt = 0; attempt < 3; attempt++) {
     const current = session;
     if (current == null || vault == null) return "Locked.";
+    if (classifyVault(vault) !== "writable") return readOnlyMessage;
     const data = structuredClone(vault);
     const done = change(data);
     const accepted = data.sharing?.accepted;
@@ -698,10 +708,12 @@ async function saveVault(change: (data: VaultRoot) => string): Promise<string> {
         current.authKeyB64,
       );
       if (!latest.ok) return `Couldn't save ${latest.message}`;
-      const decoded = decodeVault(key(), latest.blob);
+      let decoded: VaultRoot;
       try {
+        decoded = decodeVault(key(), latest.blob);
         checkNotOlder(decoded, vault);
       } catch (e) {
+        if (e instanceof VaultFormatError) return e.message;
         if (e instanceof RollbackError) return `Not saved: ${e.message}.`;
         throw e;
       }
@@ -817,4 +829,7 @@ async function start(): Promise<void> {
 void start();
 
 // The vault editor outlives the popup and never needs host permissions.
-document.querySelector<HTMLAnchorElement>("#local-vault")!.href = new URL("vault.html", location.href).href;
+document.querySelector<HTMLAnchorElement>("#local-vault")!.href = new URL(
+  "vault.html",
+  location.href,
+).href;

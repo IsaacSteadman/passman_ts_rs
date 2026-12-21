@@ -1,3 +1,4 @@
+import { classifyVault, readOnlyMessage } from "./vaultFormat";
 // The Shared Vaults section: the user's sharing identity, the people they've
 // verified, and the shared vaults they're in (see sharedVaultModel.ts for how
 // those are checked, saved and kept on the device).
@@ -381,6 +382,7 @@ export function initSharedVaultsPanel(
   }
 
   /** Shows the vaults kept on this device, before reaching the server. */
+  const blocked = new Set<string>();
   async function loadCached(): Promise<void> {
     const account = deps.cacheAccount();
     if (account == null) return;
@@ -389,6 +391,7 @@ export function initSharedVaultsPanel(
       try {
         addCard(SharedVault.fromCache(client, cached));
       } catch (e) {
+        if (cached.pending) blocked.add(cached.vaultId);
         status.textContent = `⚠ Couldn't open a shared vault kept on this device: ${errorMessage(e)}`;
       }
     }
@@ -403,6 +406,7 @@ export function initSharedVaultsPanel(
         const infos = await client.listVaults();
         const listed = new Set(infos.map((info) => info.id));
         for (const info of infos) {
+          if (blocked.has(info.id)) continue;
           const card = cards.get(info.id);
           if (card) void card.vault.sync(info);
           else {
@@ -574,9 +578,11 @@ export function initSharedVaultsPanel(
           ? ""
           : `Uses ${formatSize(vault.planStorage().usage)} of ${formatSize(info.maxDataSize)}.`;
       const readOnlyNote =
-        info?.writable === false
-          ? " The server no longer allows changes to this vault."
-          : "";
+        classifyVault(vault.data) === "read-only"
+          ? " " + readOnlyMessage
+          : info?.writable === false
+            ? " The server no longer allows changes to this vault."
+            : "";
       const status =
         vault.status && !/[.…]$/.test(vault.status)
           ? `${vault.status}.`
@@ -631,7 +637,9 @@ export function initSharedVaultsPanel(
       acceptButton.addEventListener("click", async () => {
         if (
           deps.getSharing()?.accepted?.[vault.id] != null &&
-          !window.confirm("Accept this vault again despite the break in membership history?")
+          !window.confirm(
+            "Accept this vault again despite the break in membership history?",
+          )
         )
           return;
         acceptButton.disabled = true;
@@ -1133,7 +1141,8 @@ export function initSharedVaultsPanel(
       }
       const infra = this.vault.data.infrastructure;
       if (infra && draft.some((m) => m.manage && !m.write)) {
-        this.vault.status = "Infrastructure managers also need edit permission.";
+        this.vault.status =
+          "Infrastructure managers also need edit permission.";
         this.render();
         return;
       }
@@ -1326,6 +1335,7 @@ export function initSharedVaultsPanel(
       enrollment.hidden = true;
       secret.value = "";
       client.reset();
+      blocked.clear();
       cards.clear();
       ownFingerprint = null;
       list.replaceChildren();

@@ -1,3 +1,4 @@
+import { type VaultFormat, checkVault, forWrite } from "./vaultFormat";
 // Shared vault cryptography for the browser: typed wrappers around the
 // checks and signatures in passman_crypto/src/sharing.rs (which the server
 // runs too), and the encryption of a vault's contents. See that file for the
@@ -105,7 +106,7 @@ export interface Infrastructure {
     recovery: Infrastructure["recovery"];
   }[];
 }
-export interface SharedContent {
+export interface SharedContent extends VaultFormat {
   infrastructure?: Infrastructure;
   boot?: import("./PassTable").BootData;
   name: string;
@@ -319,6 +320,9 @@ export function tablesPlaintext(content: SharedContent): string {
     keyring: content.infrastructure?.keyring,
     recovery: content.infrastructure?.recovery,
     changes: content.infrastructure?.changes,
+    format: content.format,
+    readVersion: content.readVersion,
+    writeVersion: content.writeVersion,
     name: content.name,
     tables: content.tables,
     boot: content.boot,
@@ -350,6 +354,7 @@ export function sealVersion(
   keys: EpochKeys,
   content: SharedContent,
 ): Uint8Array {
+  checkVault(content, true);
   const encryptedTables = encryptBlob(
     keys.tables,
     encoder.encode(tablesPlaintext(content)),
@@ -404,10 +409,12 @@ export function decryptVersion(
 ): { body: VersionBody; content: SharedContent; tablesJson: string } {
   const [body, , tables, history] = decodeFrames(wire, 4);
   const header = JSON.parse(decoder.decode(body)) as VersionBody;
+  if (header.v !== 1 && header.v !== 2)
+    throw new Error("Update Passman to open this shared vault.");
   const [service, encrypted] =
     header.v === 2 ? decodeFrames(tables, 2) : [null, tables];
   const tablesJson = decoder.decode(decryptBlob(keys.tables, encrypted));
-  const parsed = JSON.parse(tablesJson) as {
+  const parsed = JSON.parse(tablesJson) as VaultFormat & {
     keyring: Infrastructure["keyring"];
     recovery: Infrastructure["recovery"];
     changes: Infrastructure["changes"];
@@ -416,6 +423,7 @@ export function decryptVersion(
     boot?: SharedContent["boot"];
     minHistory?: number;
   };
+  checkVault(parsed);
   return {
     body: JSON.parse(decoder.decode(body)) as VersionBody,
     tablesJson,
@@ -428,6 +436,9 @@ export function decryptVersion(
             changes: parsed.changes,
           }
         : undefined,
+      format: parsed.format,
+      readVersion: parsed.readVersion,
+      writeVersion: parsed.writeVersion,
       name: parsed.name,
       tables: parsed.tables,
       boot: parsed.boot,
@@ -444,16 +455,21 @@ export function encryptPending(
   keys: EpochKeys,
   content: SharedContent,
 ): Uint8Array<ArrayBuffer> {
-  return encryptBlob(keys.tables, encoder.encode(JSON.stringify(content)));
+  return encryptBlob(
+    keys.tables,
+    encoder.encode(JSON.stringify(forWrite(content))),
+  );
 }
 
 export function decryptPending(
   keys: EpochKeys,
   blob: Uint8Array,
 ): SharedContent {
-  return JSON.parse(
+  const pending = JSON.parse(
     decoder.decode(decryptBlob(keys.tables, blob)),
   ) as SharedContent;
+  checkVault(pending, true);
+  return pending;
 }
 
 /** Checks and decrypts an archived version's history. */
