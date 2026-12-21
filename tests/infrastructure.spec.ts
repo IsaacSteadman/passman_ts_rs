@@ -115,8 +115,8 @@ issue(SimpleNamespace(env="staging"))
     );
     await page.locator("details[name=import-export] > summary").click();
     await page.uncheck("[name=backup-history]");
-    await page.fill("#backup-pass", "offline-test");
-    await page.fill("#backup-pass-confirm", "offline-test");
+    await page.fill("#backup-pass", "offline lagoon tinsel marrow");
+    await page.fill("#backup-pass-confirm", "offline lagoon tinsel marrow");
     const download = page.waitForEvent("download");
     await page.click("[name=download-backup]");
     const rescue = await readFile(await (await download).path());
@@ -128,7 +128,7 @@ issue(SimpleNamespace(env="staging"))
     await cards
       .getByLabel("Recovery copy", { exact: true })
       .setInputFiles(file);
-    await cards.getByPlaceholder("Recovery copy password").fill("offline-test");
+    await cards.getByPlaceholder("Recovery copy password").fill("offline lagoon tinsel marrow");
     const activated = page.waitForResponse(
       (r) => r.url().includes("/version?") && r.request().method() === "PUT",
     );
@@ -162,7 +162,7 @@ print(tool("staging",{"keepBackups":15},p))
     const desktop = execFileSync(
       "target/debug/passman_ts_rs",
       ["--recover", personal, archive],
-      { input: JSON.stringify(["", "offline-test"]) },
+      { input: JSON.stringify(["", "offline lagoon tinsel marrow"]) },
     );
     async function saveChange(label: string) {
       const saved = page.waitForResponse(
@@ -174,7 +174,7 @@ print(tool("staging",{"keepBackups":15},p))
     await cards
       .getByLabel("Recovery copy", { exact: true })
       .setInputFiles(file);
-    await cards.getByPlaceholder("Recovery copy password").fill("offline-test");
+    await cards.getByPlaceholder("Recovery copy password").fill("offline lagoon tinsel marrow");
     await saveChange("Verify recovery copy");
     await saveChange("Prepare new backup key pair");
     await expect(cards).toContainText("Verify copy and activate key");
@@ -195,7 +195,7 @@ print(tool("staging",{"keepBackups":15},p))
       execFileSync(
         "target/debug/passman_ts_rs",
         ["--recover", personal, newer],
-        { input: JSON.stringify(["", "offline-test"]), stdio: "pipe" },
+        { input: JSON.stringify(["", "offline lagoon tinsel marrow"]), stdio: "pipe" },
       ),
     ).toThrow();
     const recover = (path: string) =>
@@ -213,7 +213,7 @@ print(tool("staging",{"keepBackups":15},p))
     const offline = page.locator("#offline-backup");
     await offline.locator("input[type=file]").setInputFiles(file);
     await offline.locator("input[accept='.pmbackup']").setInputFiles(archive);
-    await offline.locator("[name=offline-pass]").fill("offline-test");
+    await offline.locator("[name=offline-pass]").fill("offline lagoon tinsel marrow");
     await offline.getByText("Unlock offline").click();
     const restored = page.waitForEvent("download");
     await offline

@@ -1,4 +1,5 @@
 import { currentFormat, classifyVault, readOnlyMessage } from "./vaultFormat";
+import { passwordProblem } from "./passwordStrength";
 // The Import & Export section: encrypted backups, unencrypted exports and
 // importing files (see vaultTransfer.ts).
 
@@ -167,21 +168,38 @@ export function initImportExportPanel(
       backupStatus.textContent = "Select tables or machines first.";
       return;
     }
-    if (!backupPass.value) {
+    // The value checked is the value used, even if the field changes meanwhile.
+    const password = backupPass.value;
+    if (!password) {
       backupStatus.textContent = "Choose a password for the backup.";
       return;
     }
     const accountMode = useAccount.checked;
-    if (!accountMode && backupPass.value !== backupConfirm.value) {
+    if (!accountMode && password !== backupConfirm.value) {
       backupStatus.textContent = "The passwords don't match.";
       return;
     }
     backupButton.disabled = true;
-    backupStatus.textContent = "Encrypting…";
     try {
+      // An account backup uses the master password, which was checked when
+      // it was chosen. Anyone who gets a password backup can guess offline.
+      if (!accountMode) {
+        backupStatus.textContent = "Checking the password…";
+        const username = account()?.username;
+        const problem = await passwordProblem(
+          "Backup password",
+          password,
+          username ? [username] : [],
+        );
+        if (problem) {
+          backupStatus.textContent = problem;
+          return;
+        }
+      }
+      backupStatus.textContent = "Encrypting…";
       await nextFrame(); // show the status: deriving the key takes a moment
-      if (getVault() !== vault || !backupPass.value) return;
-      if (accountMode && !verifyMaster(backupPass.value))
+      if (getVault() !== vault || backupPass.value !== password) return;
+      if (accountMode && !verifyMaster(password))
         throw new ImportError(
           "Incorrect current master password.",
           "credentials",
@@ -190,7 +208,7 @@ export function initImportExportPanel(
         `passman-${partial ? "selection" : "backup"}-${today()}.passman`,
         encryptBackup(
           snapshot,
-          backupPass.value,
+          password,
           accountMode ? "account" : "password",
           account()?.username,
         ),

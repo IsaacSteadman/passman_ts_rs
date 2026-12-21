@@ -12,7 +12,7 @@ import { createPasskey, encodePasskey } from "../frontend/passkeys";
  *  password managers. Each test registers its own users. */
 const START = "/?server_pass=test";
 const PASSWORD = "correct horse battery staple";
-const BACKUP_PASSWORD = "backup staple";
+const BACKUP_PASSWORD = "harbor velvet quince mosaic";
 
 function uniqueUsername(): string {
   return `x${Date.now()}${Math.floor(Math.random() * 1e6)}`;
@@ -177,6 +177,14 @@ test.describe("Import & Export", () => {
     await expect(a.locator("[name='backup-status']")).toHaveText(
       "The passwords don't match.",
     );
+    // Anyone holding a password backup can guess offline, so it must be strong.
+    await a.fill("input[name='backup-pass']", "backup staple");
+    await a.fill("input[name='backup-pass-confirm']", "backup staple");
+    await a.click("button[name='download-backup']");
+    await expect(a.locator("[name='backup-status']")).toContainText(
+      "Backup password too weak",
+    );
+    await a.fill("input[name='backup-pass']", BACKUP_PASSWORD);
     await a.fill("input[name='backup-pass-confirm']", BACKUP_PASSWORD);
     const [download] = await Promise.all([
       a.waitForEvent("download"),
