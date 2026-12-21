@@ -359,6 +359,7 @@ pub fn verify_quote_signature(ak: &[u8], attest: &[u8], signature: &[u8]) -> Res
         "the quote must be signed with SHA-256"
     );
     let bad = || anyhow!("the quote's signature doesn't match the machine's attestation key");
+    // TPM IDs select only these SHA-256 verification profiles.
     match alg {
         TPM_ALG_ECDSA => {
             let pad = |x: &[u8]| -> Result<[u8; 32]> {
@@ -380,6 +381,7 @@ pub fn verify_quote_signature(ak: &[u8], attest: &[u8], signature: &[u8]) -> Res
             r.end()?;
             let key = rsa::PublicKey::from_public_key_der(ak)
                 .map_err(|_| anyhow!("the attestation key isn't an RSA key"))?;
+            crate::keys::rsa_bits(&key)?;
             let sig = rsa::pkcs1v15::Signature::try_from(sig).map_err(|_| bad())?;
             rsa::pkcs1v15::VerifyingKey::<Sha256>::new(key)
                 .verify(attest, &sig)
@@ -409,11 +411,7 @@ pub fn normalize_attestation_key(text: &str) -> Result<Vec<u8>> {
     if p256::ecdsa::VerifyingKey::from_public_key_der(&der).is_err() {
         let key = rsa::PublicKey::from_public_key_der(&der)
             .map_err(|_| anyhow!("the attestation key must be a P-256 or RSA public key"))?;
-        let bits = rsa::traits::PublicKeyParts::size(&key) * 8;
-        ensure!(
-            bits >= 2048,
-            "the attestation key is too small ({bits} bits)"
-        );
+        crate::keys::rsa_bits(&key)?;
     }
     Ok(der)
 }

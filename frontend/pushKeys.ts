@@ -113,10 +113,12 @@ export async function openPushMessage(
   const record = await getPushKey(message.id);
   if (record == null) return null;
   try {
+    const iv = fromBase64Url(message.n);
+    if (iv.length !== 12) return null; // fixed AES-256-GCM notification profile
     const plaintext = await crypto.subtle.decrypt(
       {
         name: "AES-GCM",
-        iv: fromBase64Url(message.n),
+        iv,
         additionalData: new TextEncoder().encode(message.id),
       },
       record.key,

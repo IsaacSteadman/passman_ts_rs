@@ -119,6 +119,7 @@ struct Bundle {
 }
 
 impl Bundle {
+    // One bundle version fixes both signature algorithms and the wrapping KEM.
     fn parse(bundle: &[u8]) -> Result<Self> {
         anyhow::ensure!(
             bundle.len() == BUNDLE_SIZE && bundle[0] == BUNDLE_VERSION,

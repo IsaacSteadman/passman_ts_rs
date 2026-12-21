@@ -43,10 +43,10 @@ export const ML_DSA_44 = -48;
 export const ML_DSA_65 = -49;
 export const ML_DSA_87 = -50;
 
-const ML_DSA: Record<number, { name: string; publicKeySize: number; oid: number }> = {
-  [ML_DSA_44]: { name: "ml-dsa-44", publicKeySize: 1312, oid: 0x11 },
-  [ML_DSA_65]: { name: "ml-dsa-65", publicKeySize: 1952, oid: 0x12 },
-  [ML_DSA_87]: { name: "ml-dsa-87", publicKeySize: 2592, oid: 0x13 },
+const ML_DSA: Record<number, { name: string; publicKeySize: number }> = {
+  [ML_DSA_44]: { name: "ml-dsa-44", publicKeySize: 1312 },
+  [ML_DSA_65]: { name: "ml-dsa-65", publicKeySize: 1952 },
+  [ML_DSA_87]: { name: "ml-dsa-87", publicKeySize: 2592 },
 };
 /** What Passman can make. */
 const ALGORITHMS = [ES256, ML_DSA_44, ML_DSA_65, ML_DSA_87];
@@ -202,21 +202,27 @@ export function algorithmSupported(algorithms: number[]): boolean {
 /** The algorithm of a new passkey for a site that takes `algorithms`: the
  *  first Passman can make, so ML-DSA only when the site prefers it. */
 export function passkeyAlgorithm(algorithms: number[] = []): number {
-  return algorithms.find((a) => ALGORITHMS.includes(a)) ?? ES256;
+  if (!algorithms.length) return ES256; // WebAuthn default only for an empty list
+  const algorithm = algorithms.find((a) => ALGORITHMS.includes(a));
+  if (algorithm === undefined) throw new Error("No supported passkey algorithm.");
+  return algorithm;
 }
 
 /** The COSE algorithm of a passkey's key (PKCS#8): ML-DSA's object
  *  identifiers are 2.16.840.1.101.3.4.3.17 to .19. */
 export function keyAlgorithm(pkcs8: Uint8Array): number {
-  const oid = [0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03];
-  for (let i = 0; i + oid.length < Math.min(pkcs8.length, 32); i++) {
-    if (oid.every((b, j) => pkcs8[i + j] === b)) {
-      const last = pkcs8[i + oid.length];
-      for (const [alg, info] of Object.entries(ML_DSA))
-        if (info.oid === last) return Number(alg);
-    }
-  }
-  return ES256;
+  // Match the complete P-256 AlgorithmIdentifier after the DER sequence
+  // length and version. WebCrypto validates the full key before use.
+  const offset = 5 + (pkcs8[1] & 0x80 ? pkcs8[1] & 0x7f : 0);
+  const p256 = [0x30, 0x13, 0x06, 7, 0x2a, 0x86, 0x48, 0xce, 0x3d, 2, 1,
+    0x06, 8, 0x2a, 0x86, 0x48, 0xce, 0x3d, 3, 1, 7];
+  if (pkcs8[0] === 0x30 && p256.every((b, i) => pkcs8[offset + i] === b)) return ES256;
+  // Let the Rust PKCS#8 parser identify ML-DSA. Other key-cell algorithms
+  // are never valid here, even when key_sign also supports them.
+  const key = JSON.parse(wasm().keypair_import(pkcs8)) as { algorithm: string };
+  for (const [id, info] of Object.entries(ML_DSA))
+    if (info.name === key.algorithm) return Number(id);
+  throw new Error("Update Passman to use this passkey.");
 }
 
 // ── The authenticator ──────────────────────────────────────────────────────

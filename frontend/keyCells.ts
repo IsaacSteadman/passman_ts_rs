@@ -140,7 +140,7 @@ export function decodeKeyPair(value: string): KeyPairData | null {
     if (
       !isObject(data) ||
       data.v !== 1 ||
-      typeof data.algorithm !== "string" ||
+      !KEY_ALGORITHMS.some(([id]) => id === data.algorithm) ||
       typeof data.privateKey !== "string" ||
       typeof data.publicKey !== "string" ||
       typeof data.fingerprint !== "string" ||
@@ -175,7 +175,7 @@ export function validKeyCell(type: KeyCellType, value: string): boolean {
     const info = JSON.parse(
       wasm().keypair_import(fromBase64Url(data.privateKey)),
     ) as KeyPairInfo;
-    return info.publicKey === data.publicKey;
+    return info.algorithm === data.algorithm && info.publicKey === data.publicKey;
   } catch {
     return false;
   }
@@ -196,12 +196,13 @@ export function symmetricKeyValue(key: Uint8Array, label?: string): string {
 /** RSA keys come from WebCrypto, which makes them far faster than the
  *  WebAssembly code can. */
 async function generateKeyPair(algorithm: string): Promise<KeyPairInfo> {
-  const rsa = /^rsa-(\d+)$/.exec(algorithm);
-  if (rsa) {
+  // Never parse a modulus length from a supplied algorithm string.
+  const modulusLength = new Map([["rsa-2048", 2048], ["rsa-3072", 3072], ["rsa-4096", 4096]]).get(algorithm);
+  if (modulusLength) {
     const pair = await crypto.subtle.generateKey(
       {
         name: "RSASSA-PKCS1-v1_5",
-        modulusLength: Number(rsa[1]),
+        modulusLength,
         publicExponent: new Uint8Array([1, 0, 1]),
         hash: "SHA-256",
       },

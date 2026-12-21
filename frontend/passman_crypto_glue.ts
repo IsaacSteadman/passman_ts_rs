@@ -61,7 +61,7 @@ export function encryptBlob(
   return xchacha20_encrypt(
     encryptionKey.subarray(0, XCHACHA20_KEY_SIZE),
     plaintext,
-  );
+  ).slice();
 }
 
 export function decryptBlob(

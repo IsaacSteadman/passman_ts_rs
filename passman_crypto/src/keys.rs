@@ -154,9 +154,16 @@ const OID_ECDSA_SHA384: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840
 const OID_DATA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.1");
 const OID_SIGNED_DATA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.2");
 
-/// RSA keys smaller than this aren't accepted (UEFI needs 2048 bits).
-const MIN_RSA_BITS: usize = 2048;
-const MAX_RSA_BITS: usize = 8192;
+// Validate actual modulus bits on every import and verification path.
+// No length, hash or padding parameters are negotiated with the file.
+pub(crate) fn rsa_bits(key: &impl rsa::traits::PublicKeyParts) -> Result<u32> {
+    let bits = key.n().bit_width();
+    ensure!(
+        matches!(bits, 2048 | 3072 | 4096),
+        "Unsupported RSA size ({bits} bits)"
+    );
+    Ok(bits)
+}
 
 impl PrivateKey {
     fn generate(algorithm: Algorithm) -> Result<Self> {
@@ -198,7 +205,7 @@ impl PrivateKey {
 
     fn algorithm(&self) -> Result<Algorithm> {
         Ok(match self {
-            Self::Rsa(key) => match rsa::traits::PublicKeyParts::size(key.as_ref()) * 8 {
+            Self::Rsa(key) => match rsa_bits(key.as_ref())? {
                 2048 => Algorithm::Rsa2048,
                 3072 => Algorithm::Rsa3072,
                 4096 => Algorithm::Rsa4096,
@@ -222,11 +229,7 @@ impl PrivateKey {
         let bad = |what: &str| anyhow!("damaged {what} private key");
         Ok(if oid == OID_RSA {
             let key = rsa::PrivateKey::from_pkcs8_der(der).map_err(|_| bad("RSA"))?;
-            let bits = rsa::traits::PublicKeyParts::size(&key) * 8;
-            ensure!(
-                (MIN_RSA_BITS..=MAX_RSA_BITS).contains(&bits),
-                "RSA keys must have 2048 to 8192 bits, this one has {bits}"
-            );
+            rsa_bits(&key)?;
             Self::Rsa(Box::new(key))
         } else if oid == OID_EC {
             let curve = info
@@ -738,6 +741,7 @@ pub fn verify(spki_der: &[u8], data: &[u8], signature: &[u8]) -> Result<()> {
     if oid == OID_RSA {
         use spki::DecodePublicKey as _;
         let key = rsa::PublicKey::from_public_key_der(spki_der)?;
+        rsa_bits(&key)?;
         let sig = rsa::pkcs1v15::Signature::try_from(signature).map_err(|_| bad())?;
         rsa::pkcs1v15::VerifyingKey::<Sha256>::new(key)
             .verify(data, &sig)

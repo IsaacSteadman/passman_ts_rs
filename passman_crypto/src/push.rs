@@ -61,6 +61,8 @@ pub fn encapsulate(public: &[u8], subscription_id: &str) -> Result<(Vec<u8>, [u8
 }
 
 /// The device's side: the notification key from the server's ciphertext.
+// Only X-Wing ciphertexts are accepted. Subscription IDs bind the
+// derivation to a destination and never select parameters.
 pub fn decapsulate(secret: &[u8], ciphertext: &[u8], subscription_id: &str) -> Result<[u8; 32]> {
     let seed: [u8; PUSH_SECRET_SIZE] = secret
         .try_into()

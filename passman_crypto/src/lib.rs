@@ -305,6 +305,8 @@ fn js_err(e: anyhow::Error) -> JsError {
 
 pub const RELEASE_DOMAIN: &str = "owner release manifest v1";
 
+// Only canonical paths and SHA-512 digests. The signing domain and
+// hybrid signature pair are fixed by the verifier, never the manifest.
 fn release_manifest(bytes: &[u8]) -> anyhow::Result<()> {
     use anyhow::ensure;
     let files: std::collections::BTreeMap<String, String> = serde_json::from_slice(bytes)?;
