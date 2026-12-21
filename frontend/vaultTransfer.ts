@@ -267,7 +267,7 @@ function fromJson(parsed: unknown): ImportSource {
       throw new ImportError(
         "This backup was made by a newer version of Passman, or is damaged.",
       );
-    const mode = parsed.mode === undefined ? "password" : parsed.mode;
+    const mode = parsed.mode;
     if (mode !== "password" && mode !== "account")
       throw new ImportError("Unknown backup unlock mode.");
     const salt = fromBase64(parsed.salt);

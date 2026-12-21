@@ -220,7 +220,10 @@ async function finishUnlock(result: LoginResult | string): Promise<void> {
         // invitations aren't used until accepted
         if (vault.pending) continue;
         if (sharing.accepted && classifyVault(ownVault) === "writable")
-          sharing.accepted[vault.id] = vault.checkpoint();
+          sharing.accepted[vault.id] = {
+            ...sharing.accepted[vault.id],
+            ...vault.checkpoint(),
+          };
         unverified.set(vault.id, vault.unverifiedManagers(sharing.contacts));
         logins.push(
           ...loginsIn(vault.data.tables, {

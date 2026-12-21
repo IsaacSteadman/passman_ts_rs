@@ -478,13 +478,13 @@ export function initSharedVaultsPanel(
     const sharing = deps.getSharing();
     if (sharing == null || !vault.verifiedInviter()) return false;
     const previous = sharing.accepted?.[vault.id];
-    const seq = typeof previous === "number" ? previous : previous?.seq;
+    const seq = previous?.seq;
     if (seq != null && seq > vault.latest.body.seq) return false;
     const saved = await deps.setSharing({
       ...sharing,
       accepted: {
         ...sharing.accepted,
-        [vault.id]: { ...Object(previous), ...vault.checkpoint() },
+        [vault.id]: { ...previous, ...vault.checkpoint() },
       },
     });
     vault.refreshPending();
@@ -1277,10 +1277,7 @@ export function initSharedVaultsPanel(
       const accepted = deps.getSharing()?.accepted;
       if (!accepted) return;
       for (const { vault } of active())
-        accepted[vault.id] = {
-          ...Object(accepted[vault.id]),
-          ...vault.checkpoint(),
-        };
+        accepted[vault.id] = { ...accepted[vault.id], ...vault.checkpoint() };
     },
     snapshots: () =>
       active().map(({ vault }) => ({

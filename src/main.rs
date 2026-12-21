@@ -2406,18 +2406,6 @@ mod tests {
             .collect();
         left.sort();
         assert_eq!(left, ["keep", "notes.txt", "rm4a-wait.json"]);
-        drop(registry);
-
-        // a machine file from the release that kept requests in it is
-        // written again without them
-        let mut doc: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&machine_file).unwrap()).unwrap();
-        doc["requests"] = serde_json::json!([{ "nonce": "old" }]);
-        std::fs::write(&machine_file, serde_json::to_vec(&doc).unwrap()).unwrap();
-        let registry = load().await.unwrap();
-        let doc: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&machine_file).unwrap()).unwrap();
-        assert!(doc.get("requests").is_none());
         assert_eq!(registry.machines("alice").await.len(), 1);
     }
 

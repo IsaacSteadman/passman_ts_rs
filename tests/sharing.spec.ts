@@ -490,77 +490,39 @@ test("a gap blocks manager rotation and preserves offline edits until verified r
   await expect(member(page, "Trip", bob.name)).toHaveCount(0);
 });
 
-// Supply an older or conflicting personal-vault entry before encryption.
-async function changeAcceptance(page: Page, legacy: boolean) {
-  await page.evaluate((numeric) => {
+// Supply a conflicting personal-vault entry before encryption.
+async function changeAcceptance(page: Page) {
+  await page.evaluate(() => {
     const encode = TextEncoder.prototype.encode;
     TextEncoder.prototype.encode = function (input) {
       if (input?.startsWith("{") && input.includes('"accepted"')) {
         const data = JSON.parse(input);
         if (data.sharing?.accepted) {
           for (const id of Object.keys(data.sharing.accepted))
-            if (numeric) data.sharing.accepted[id] = data.sharing.accepted[id].seq;
-            else data.sharing.accepted[id].hash = "conflicting";
+            data.sharing.accepted[id].hash = "conflicting";
           input = JSON.stringify(data);
         }
       }
       return encode.call(this, input);
     };
-  }, legacy);
+  });
 }
 
 test("a matching sequence with a different hash is an invitation", async ({
   browser,
 }) => {
   const { page, name } = await sharingUser(browser);
-  await changeAcceptance(page, false);
+  await changeAcceptance(page);
   await createVault(page, "Fork");
   const reader = await browser.newPage();
   await login(reader, name);
   await expect(vaultCard(reader, "Fork")).toContainText("Invitation from");
 });
 
-test("legacy numeric acceptance opens and upgrades on the next personal save", async ({
-  browser,
-}) => {
-  const { page, name } = await sharingUser(browser);
-  await changeAcceptance(page, true);
-  await createVault(page, "Legacy");
-
-  const reader = await browser.newPage();
-  await reader.addInitScript(() => {
-    const parse = JSON.parse;
-    JSON.parse = (input, reviver) => {
-      const data = parse(input, reviver);
-      if (data?.sharing?.accepted)
-        document.documentElement.dataset.acceptance = JSON.stringify(
-          Object.values(data.sharing.accepted)[0],
-        );
-      return data;
-    };
-  });
-  await login(reader, name);
-  await expect(vaultCard(reader, "Legacy")).toContainText("Can edit");
-  await expect(reader.locator("html")).toHaveAttribute("data-acceptance", "0");
-  const saved = reader.waitForResponse(
-    (r) =>
-      r.url().includes("/pass-table?") &&
-      r.request().method() === "PUT" &&
-      r.ok(),
-  );
-  await reader.click("button:has-text('Add Table')");
-  await saved;
-  await login(reader, name);
-  await expect(reader.locator("html")).toHaveAttribute(
-    "data-acceptance",
-    /"seq":0,"hash":"[^"]+"/,
-  );
-});
-
 test("merging personal vaults keeps the newest hash checkpoint", () => {
   const latest = { seq: 4, hash: "latest" };
-  const personal = (accepted: number | typeof latest) => ({
-    tables: [],
+  const personal = (accepted: typeof latest) => ({
+    format: 1, readVersion: 1, writeVersion: 1, tables: [],
     history: [],
     sharing: {
       identitySecret: "same",
@@ -568,10 +530,10 @@ test("merging personal vaults keeps the newest hash checkpoint", () => {
       accepted: { trip: accepted },
     },
   });
-  for (const older of [6, { seq: 2, hash: "older" }]) {
+  for (const older of [{ seq: 2, hash: "older" }]) {
     for (const [local, remote] of [[older, latest], [latest, older]]) {
       const { merged } = mergeVaults(
-        personal(0),
+        personal({ seq: 0, hash: "base" }),
         personal(local),
         personal(remote),
       );

@@ -231,14 +231,6 @@ fn request_file_name(machine_id: &str) -> String {
     format!("{machine_id}{REQUEST_SUFFIX}")
 }
 
-/// The fields of the release before requests were kept apart (they were in
-/// the machine's file): such a file is written again without them.
-#[derive(Deserialize)]
-struct LegacyFields {
-    #[serde(default)]
-    requests: Option<serde::de::IgnoredAny>,
-}
-
 /// `deadline` as Unix time in milliseconds.
 fn deadline_millis(deadline: Instant, now: Instant, now_ms: u64) -> u64 {
     let left = deadline.saturating_duration_since(now).as_millis();
@@ -457,7 +449,6 @@ impl BootRegistry {
         let dir = dir.join("machines");
         create_private_dir(&dir).await?;
         let mut machines = HashMap::new();
-        let mut rewrite = Vec::new();
         let mut entries = tokio::fs::read_dir(&dir).await?;
         while let Some(entry) = entries.next_entry().await? {
             let name = entry.file_name();
@@ -470,9 +461,6 @@ impl BootRegistry {
             let data = tokio::fs::read(entry.path()).await?;
             let machine: Machine = serde_json::from_slice(&data)
                 .map_err(|e| anyhow::anyhow!("{:?}: {e}", entry.path()))?;
-            if serde_json::from_slice::<LegacyFields>(&data).is_ok_and(|l| l.requests.is_some()) {
-                rewrite.push(id.to_string());
-            }
             machines.insert(id.to_string(), machine);
         }
 
@@ -570,15 +558,6 @@ impl BootRegistry {
                 requests,
             }),
         };
-        {
-            let inner = registry.inner.lock().await;
-            for id in rewrite {
-                registry
-                    .save(&inner, &id)
-                    .await
-                    .map_err(|_| anyhow::anyhow!("couldn't write {id}'s file again"))?;
-            }
-        }
         Ok(registry)
     }
 

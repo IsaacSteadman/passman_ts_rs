@@ -1091,7 +1091,6 @@ export class SharedVault {
   private joined(): {
     record: sc.VerifiedRecord;
     index: number;
-    known: boolean;
   } | null {
     const username = this.client.username();
     const fingerprint = this.me?.fingerprint;
@@ -1107,7 +1106,7 @@ export class SharedVault {
     }
     if (index < 0) return null;
     const record = this.records[index];
-    return { record, index, known: index > 0 || record.body.seq === 0 };
+    return { record, index };
   }
 
   /** Who added this user, with the identity they signed it with. */
@@ -1127,10 +1126,9 @@ export class SharedVault {
     const at = this.client.env.sharing()?.accepted?.[this.id];
     const joined = this.joined();
     if (this.disconnected || at == null || joined == null) return false;
-    const seq = typeof at === "number" ? at : at.seq;
+    const seq = at.seq;
     if (seq < joined.record.body.seq || seq > this.latest.body.seq)
       return false;
-    if (typeof at === "number") return joined.known && this.verifiedInviter();
     const record = this.records.find((r) => r.body.seq === seq);
     return record != null && sc.recordHash(record.wire) === at.hash;
   }

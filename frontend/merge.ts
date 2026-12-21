@@ -497,14 +497,19 @@ function mergeSharing(
   };
   for (const [id, entry] of Object.entries(local?.accepted ?? {})) {
     const other = accepted[id];
-    // Never downgrade a hash checkpoint to a legacy sequence number.
-    if (
-      other == null ||
-      (typeof entry === "number"
-        ? typeof other === "number" && entry > other
-        : typeof other === "number" || entry.seq > other.seq)
-    )
-      accepted[id] = entry;
+    const latest = other == null || entry.seq > other.seq ? entry : other;
+    accepted[id] = {
+      ...extras(
+        base?.accepted?.[id],
+        entry,
+        other,
+        ["seq", "hash"],
+        conflicts,
+        "Acceptance",
+      ),
+      seq: latest.seq,
+      hash: latest.hash,
+    };
   }
   const merged: SharingData = {
     ...extras(

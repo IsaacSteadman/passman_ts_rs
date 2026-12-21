@@ -154,11 +154,13 @@ function resume(stored: StoredSession): void {
   filterShared(stored);
 }
 
+function acceptanceTag(entry?: { seq: number; hash: string }) {
+  return entry && JSON.stringify([entry.seq, entry.hash]);
+}
+
 function filterShared(stored: StoredSession): void {
   stored.shared = stored.shared.filter(
-    (s) =>
-      s.acceptance != null &&
-      s.acceptance === JSON.stringify(vault?.sharing?.accepted?.[s.id]),
+    (s) => s.acceptance === acceptanceTag(vault?.sharing?.accepted?.[s.id]),
   );
   sharedTables = new Map(
     stored.shared.map((s) => [s.id, openTables(s.tables)]),
@@ -253,7 +255,7 @@ async function refreshShared(current: StoredSession): Promise<void> {
   for (const info of infos) {
     // invitations aren't used until accepted (in the web app)
     if (sharing.accepted?.[info.id] == null) continue;
-    const acceptance = JSON.stringify(sharing.accepted[info.id]);
+    const acceptance = acceptanceTag(sharing.accepted[info.id])!;
     const cached = current.shared.find(
       (s) => s.id === info.id && s.acceptance === acceptance,
     );
@@ -676,12 +678,8 @@ async function saveVault(change: (data: VaultRoot) => string): Promise<string> {
     const done = change(data);
     const accepted = data.sharing?.accepted;
     for (const shared of current.shared) {
-      if (
-        accepted &&
-        shared.checkpoint &&
-        shared.acceptance === JSON.stringify(accepted[shared.id])
-      )
-        accepted[shared.id] = shared.checkpoint;
+      if (accepted && shared.acceptance === acceptanceTag(accepted[shared.id]))
+        accepted[shared.id] = { ...accepted[shared.id], ...shared.checkpoint };
     }
     const { blob, saved } = sealVault(key(), data, vault);
     const url = serverUrl("/pass-table");
@@ -735,8 +733,7 @@ async function saveVault(change: (data: VaultRoot) => string): Promise<string> {
     }
     vault = saved;
     for (const shared of current.shared)
-      if (shared.checkpoint)
-        shared.acceptance = JSON.stringify(shared.checkpoint);
+      shared.acceptance = acceptanceTag(shared.checkpoint)!;
     filterShared(current);
     current.vault = toBase64Url(blob);
     current.etag = response.headers.get("ETag");

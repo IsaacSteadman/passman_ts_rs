@@ -35,8 +35,8 @@ export async function saveSettings(settings: Settings): Promise<void> {
 /** A shared vault as last downloaded and checked. */
 export interface StoredSharedVault {
   /** Personal-vault acceptance this download was checked against. */
-  acceptance?: string;
-  checkpoint?: { seq: number; hash: string };
+  acceptance: string;
+  checkpoint: { seq: number; hash: string };
   id: string;
   name: string;
   /** Its server ETag, "{epoch}-{version}", to tell when it changed (and to
