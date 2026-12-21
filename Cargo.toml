@@ -7,6 +7,7 @@ resolver = "2"
 name = "passman_ts_rs"
 default-run = "passman_ts_rs"
 version = "0.1.0"
+publish = false
 edition = "2024"
 
 [features]
@@ -14,10 +15,19 @@ tsbindings = ["ts-rs"]
 default = ["tsbindings"]
 
 [dependencies]
-actix-files = "0.6"
-actix-web = "4.12.1"
+actix-files = "0.7.4"
+# No cookies: passman sets none, and the cookie crate only adds surface.
+actix-web = { version = "4.24.2", default-features = false, features = [
+    "macros", "compress-brotli", "compress-gzip", "compress-zstd", "http2", "unicode", "compat",
+] }
+# actix-server 2.8 (the newest that builds on the patched tokio 1.48, see
+# [patch.crates-io]) needs actix-rt's signal feature, which actix-rt 2.14+
+# no longer enables by default. Drop this once the patch moves to tokio 1.51+.
+actix-rt = { version = "2.16", default-features = false, features = ["signal"] }
 anyhow = "1.0.100"
-awc = { version = "3", features = ["rustls-0_23"] }
+awc = { version = "3.8.2", default-features = false, features = [
+    "rustls-0_23", "compress-brotli", "compress-gzip", "compress-zstd",
+] }
 base64 = "0.23.1"
 async-stream = "0.3.6"
 futures-util = "0.3.31"
@@ -28,7 +38,9 @@ serde_json = "1.0.145"
 semver = { version = "1", features = ["serde"] }
 sha2 = "0.10"
 subtle = "2.6.1"
-tokio = { version = "1.48.0", features = ["full"] }
+# Exactly the patched version (see [patch.crates-io]), so `cargo update` can't
+# swap in an unpatched tokio; crates that need a newer one stay held back.
+tokio = { version = "=1.48.0", features = ["full"] }
 ts-rs = { version = "11.0.0", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-native-certs = "0.8"
@@ -47,7 +59,10 @@ opt-level = 3
 opt-level = 3
 
 # tokio with `RwLock::upgrade` (patches/tokio-1.48.0.patch);
-# run scripts/patch-crates.sh before building to create this directory
+# run scripts/patch-crates.sh before building to create this directory.
+# Moving to a newer tokio means re-deriving the patch: tokio 1.51+ reworked
+# batch_semaphore (queued/assign_permits), and the patch no longer applies to
+# 1.55. Until then awc stays at 3.8, actix-server at 2.8, tokio-util at 0.7.19.
 [patch.crates-io]
 tokio = { path = ".patched-crates/tokio-1.48.0" }
 # RSA key generation and SLH-DSA are far too slow unoptimized

@@ -1,0 +1,34 @@
+# Run `cargo deny check` before each release.
+
+[advisories]
+ignore = [
+    { id = "RUSTSEC-2026-0258", reason = "h2 0.3 has no fixed release and actix-http 3 still requires it. The server's bind() serves HTTP/1.x only, so h2 is reached only by awc's outgoing HTTPS requests (push services, OneDrive), where the remote server could slow this one client connection down." },
+]
+
+[licenses]
+# The owner's rule: no GPL-3 or AGPL dependencies. Only permissive licenses
+# are allowed, so anything new has to be looked at before it can be added.
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-1-Clause",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.9
+# passman_ts_rs and passman_crypto themselves (publish = false)
+private = { ignore = true }
+
+[bans]
+multiple-versions = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

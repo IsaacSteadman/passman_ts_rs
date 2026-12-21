@@ -1,3 +1,8 @@
+// Route helpers return the HttpResponse to send as their error, so `?` and
+// early returns read naturally; actix-web 4.2x made HttpResponse large enough
+// to trip this lint, and boxing every error would only add noise.
+#![allow(clippy::result_large_err)]
+
 use crate::{
     boot::BootRegistry,
     push::PushService,
