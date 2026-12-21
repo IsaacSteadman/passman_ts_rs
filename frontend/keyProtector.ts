@@ -15,6 +15,7 @@
 
 import {
   deleteUnlockKey,
+  getAccount,
   getUnlockKey,
   putUnlockKey,
   type StoredUnlockKey,
@@ -22,6 +23,7 @@ import {
 
 /** What the password would otherwise derive. */
 export interface UnlockSecrets {
+  suite: number;
   authKeyB64: string;
   encryptionKey: Uint8Array;
 }
@@ -136,6 +138,7 @@ async function innerKey(prf: Uint8Array<ArrayBuffer>): Promise<CryptoKey> {
 export function encodeSecrets(secrets: UnlockSecrets): Uint8Array<ArrayBuffer> {
   return new TextEncoder().encode(
     JSON.stringify({
+      suite: secrets.suite,
       authKeyB64: secrets.authKeyB64,
       encryptionKey: Array.from(secrets.encryptionKey),
     }),
@@ -144,10 +147,12 @@ export function encodeSecrets(secrets: UnlockSecrets): Uint8Array<ArrayBuffer> {
 
 export function decodeSecrets(plaintext: ArrayBuffer): UnlockSecrets {
   const parsed = JSON.parse(new TextDecoder().decode(plaintext)) as {
+    suite: number;
     authKeyB64: string;
     encryptionKey: number[];
   };
   return {
+    suite: parsed.suite,
     authKeyB64: parsed.authKeyB64,
     encryptionKey: new Uint8Array(parsed.encryptionKey),
   };
@@ -282,7 +287,14 @@ const passkeyProtector: KeyProtector = {
 
   async status(accountId) {
     const record = await load(accountId);
-    return record && { current: record.wrapped != null, synced: record.synced };
+    return (
+      record && {
+        current:
+          record.wrapped != null &&
+          record.suite === (await getAccount(accountId))?.suite,
+        synced: record.synced,
+      }
+    );
   },
 
   async protect(accountId, label, secrets) {
@@ -321,6 +333,7 @@ const passkeyProtector: KeyProtector = {
       const response = credential.response as AuthenticatorAttestationResponse;
       record = {
         id: accountId,
+        suite: secrets.suite,
         credentialId,
         prfSalt,
         deviceKey: await crypto.subtle.generateKey(
@@ -344,6 +357,7 @@ const passkeyProtector: KeyProtector = {
     prf ??= await evaluate(record);
     await store({
       ...record,
+      suite: secrets.suite,
       wrapped: { ...record.wrapped, ...(await wrap(record, prf, secrets)) },
     });
   },
@@ -354,7 +368,10 @@ const passkeyProtector: KeyProtector = {
       throw new UnlockError(
         "Biometric unlock isn't set up for this account; unlock with the password.",
       );
-    return unwrap(record, await evaluate(record));
+    const secrets = await unwrap(record, await evaluate(record));
+    if (secrets.suite !== record.suite)
+      throw new UnlockError("Enroll biometric unlock again.");
+    return secrets;
   },
 
   async invalidate(accountId) {

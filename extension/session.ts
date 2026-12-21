@@ -8,9 +8,11 @@ import {
 // close (and the background script clears when the extension locks); the
 // settings, which hold no secrets, live in local storage.
 
+import { chooseSuite } from "../frontend/kdf";
 import { ext } from "./browserApi";
 
 export interface Settings {
+  pins?: Record<string, number>;
   server: string;
   username: string;
   serverNs: string;
@@ -34,10 +36,21 @@ export async function loadSettings(): Promise<Settings> {
   return { ...DEFAULT_SETTINGS, ...(settings as Partial<Settings>) };
 }
 
+function mergePins(previous: Settings["pins"], next: Settings["pins"]) {
+  const merged = { ...previous };
+  for (const [id, suite] of Object.entries(next ?? {}))
+    merged[id] = Math.max(merged[id] ?? 0, suite);
+  return merged;
+}
 export async function saveSettings(settings: Settings): Promise<void> {
   const previous = await loadSettings();
   await ext.storage.local.set({
-    settings: { ...previous, ...settings, format: deviceFormat },
+    settings: {
+      ...previous,
+      ...settings,
+      pins: mergePins(previous.pins, settings.pins),
+      format: deviceFormat,
+    },
   });
 }
 
@@ -62,6 +75,7 @@ export interface StoredSession {
   username: string;
   serverNs: string | null;
   serverPass: string;
+  suite: number;
   authKeyB64: string;
   /** URL-safe base64, as are the blobs. */
   encryptionKey: string;
@@ -84,7 +98,13 @@ export async function loadSession(): Promise<StoredSession | null> {
     if (session !== undefined) await clearSession();
     return null;
   }
-  return session as StoredSession;
+  const stored = session as StoredSession;
+  const id = JSON.stringify([stored.server, stored.username]);
+  chooseSuite({
+    reported: stored.suite,
+    pinned: (await loadSettings()).pins?.[id],
+  });
+  return stored;
 }
 
 export async function saveSession(session: StoredSession): Promise<void> {

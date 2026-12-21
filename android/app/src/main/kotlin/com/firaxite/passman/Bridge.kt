@@ -98,11 +98,12 @@ class Bridge(private val host: PageHost) : WebViewCompat.WebMessageListener {
             "biometricsAvailable" -> reply.ok(UnlockKeys.available(host))
 
             "protect" -> {
+                val aad = UnlockKeys.associatedData(params.getString("aad"), params.getInt("suite"))
                 val cipher = UnlockKeys.encryptCipher(host, params.getString("alias"))
                 UnlockKeys.authenticate(host, "Turn on biometric unlock", cipher) { result ->
                     result.fold(
                         onSuccess = { unlocked ->
-                            unlocked.updateAAD(params.getString("aad").toByteArray())
+                            unlocked.updateAAD(aad)
                             val ciphertext = unlocked.doFinal(params.getString("secret").fromBase64Url())
                             reply.ok(
                                 JSONObject()
@@ -116,12 +117,13 @@ class Bridge(private val host: PageHost) : WebViewCompat.WebMessageListener {
             }
 
             "unprotect" -> {
+                val aad = UnlockKeys.associatedData(params.getString("aad"), params.getInt("suite"))
                 val cipher = UnlockKeys.decryptCipher(params.getString("alias"), params.getString("iv").fromBase64Url())
                 UnlockKeys.authenticate(host, "Unlock Passman", cipher) { result ->
                     result.fold(
                         onSuccess = { unlocked ->
                             try {
-                                unlocked.updateAAD(params.getString("aad").toByteArray())
+                                unlocked.updateAAD(aad)
                                 val secret = unlocked.doFinal(params.getString("ciphertext").fromBase64Url())
                                 reply.ok(JSONObject().put("secret", secret.toBase64Url()))
                             } catch (_: AEADBadTagException) {

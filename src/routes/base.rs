@@ -26,37 +26,46 @@ pub use passman_crypto::HASH_SIZE;
 
 // Credentials are sent in these headers rather than the query string so they
 // stay out of URLs, proxy access logs and the request logging below.
+pub fn kdf_header(req: &HttpRequest, name: &str) -> Option<u32> {
+    let mut values = req.headers().get_all(name);
+    let id = values.next()?.to_str().ok()?.parse().ok()?;
+    (values.next().is_none() && passman_crypto::supported_kdf(id)).then_some(id)
+}
 pub const AUTH_KEY_HEADER: &str = "Passman-Auth-Key";
 pub const NEW_AUTH_KEY_HEADER: &str = "Passman-New-Auth-Key";
 /// percent-encoded (`encodeURIComponent`), since header values must be ASCII
 pub const SERVER_PASS_HEADER: &str = "Passman-Server-Pass";
 
-/// The start of a user's file: the version, then the SHA-512 of their auth
+/// The start of a user's file: the version and KDF suite, then the SHA-512 of their auth
 /// key (see `passman_crypto::auth_key_hash`); their encrypted vault follows.
 pub struct UserDataHeader {
+    pub suite: u32,
     pub hash: [u8; HASH_SIZE],
 }
 
 impl UserDataHeader {
-    const VERSION: u32 = 2;
-    /// Size on disk: the u32 version, then the hash.
-    pub const SIZE: usize = 4 + HASH_SIZE;
+    const VERSION: u32 = 3;
+    /// Size on disk: the u32 version and suite, then the hash.
+    pub const SIZE: usize = 8 + HASH_SIZE;
     pub async fn from_reader(f: &mut tokio::fs::File) -> anyhow::Result<Self> {
         let version = f.read_u32_le().await?;
         if version != Self::VERSION {
             anyhow::bail!("Expected exactly version {}", Self::VERSION);
         }
+        let suite = f.read_u32_le().await?;
         let mut hash = [0; HASH_SIZE];
         f.read_exact(&mut hash).await?;
-        Ok(Self { hash })
+        Ok(Self { hash, suite })
     }
     pub async fn to_writer(&self, f: &mut tokio::fs::File) -> anyhow::Result<()> {
         f.write_u32_le(Self::VERSION).await?;
+        f.write_u32_le(self.suite).await?;
         f.write_all(&self.hash).await?;
         Ok(())
     }
-    pub fn from_auth_key(auth_key: &[u8]) -> Self {
+    pub fn from_auth_key(auth_key: &[u8], suite: u32) -> Self {
         Self {
+            suite,
             hash: passman_crypto::auth_key_hash(auth_key),
         }
     }
@@ -127,7 +136,7 @@ impl AppState {
         password_header_name: &str,
     ) -> Result<GetUser, HttpResponse> {
         validate_username(username)?;
-        let password = validate_password(password, password_header_name)?;
+
         let note = |outcome: AuthOutcome| {
             req.extensions_mut().insert(outcome);
         };
@@ -179,6 +188,12 @@ impl AppState {
             }
             Ok(o) => o,
         };
+        if kdf_header(req, "Passman-Kdf") != Some(udh.suite) {
+            return Err(
+                HttpResponse::Conflict().json(json!({"type":"kdf-mismatch","suite":udh.suite}))
+            );
+        }
+        let password = validate_password(password, password_header_name)?;
         if !udh.matches(&password) {
             return Err(failed(true));
         }

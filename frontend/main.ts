@@ -1,3 +1,4 @@
+import { newestSuite, chooseSuite } from "./kdf";
 import { describeError, messages } from "./failure";
 import { currentFormat } from "./vaultFormat";
 import { passwordProblem } from "./passwordStrength";
@@ -23,7 +24,7 @@ import { initImportExportPanel } from "./importExportPanel";
 import { initSharedVaultsPanel } from "./sharedVaults";
 import { initBootPanel } from "./bootRelease";
 import { closeDialogs } from "./dialog";
-import { accountId } from "./deviceStore";
+import { accountId, suitePin, getAccount } from "./deviceStore";
 import { prepareForVault } from "./vaultTransfer";
 import { initTheme } from "./theme";
 import { serverFetch, serverUrl } from "./serverOrigin";
@@ -155,8 +156,13 @@ document.addEventListener("DOMContentLoaded", async () => {
       const session = contentHandle.getSession();
       return (
         !!session &&
-        toBase64Url(deriveAccountKeys(session.username, password).authKey) ===
-          session.authKeyB64
+        toBase64Url(
+          deriveAccountKeys(
+            session.username,
+            password,
+            chooseSuite({ reported: session.suite }),
+          ).authKey,
+        ) === session.authKeyB64
       );
     },
     () => sharedVaultsHandle.snapshots(),
@@ -278,6 +284,11 @@ document.addEventListener("DOMContentLoaded", async () => {
       ({ authKeyB64, encryptionKey } = await deriveUserKeys(
         username,
         password,
+        newestSuite,
+        Math.max(
+          (await getAccount(accountId(username, serverNs)))?.suite ?? 0,
+          await suitePin(serverUrl("/").origin, username),
+        ),
       ));
     } catch (e) {
       errorPanel.textContent = `Key derivation failed: ${e}`;
@@ -299,7 +310,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       response = await serverFetch(url, {
         method: "POST",
         headers: {
-          ...credentialHeaders(authKeyB64, serverPass),
+          ...credentialHeaders(authKeyB64, serverPass, newestSuite),
           "Content-Type": "application/octet-stream",
           "Content-Length": String(blob.byteLength),
         },
@@ -315,6 +326,12 @@ document.addEventListener("DOMContentLoaded", async () => {
       return;
     }
 
+    try {
+      await suitePin(serverUrl("/").origin, username, newestSuite);
+    } catch (e) {
+      errorPanel.textContent = `Account created, but this device couldn't save the protection level. ${e}`;
+      return;
+    }
     regPasswordInput.value = "";
     regConfirmInput.value = "";
     // Switch back to login with a success hint

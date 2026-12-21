@@ -207,6 +207,7 @@ async function finishUnlock(result: LoginResult | string): Promise<void> {
       username: result.username,
       serverNs: result.serverNs,
       serverPass: result.serverPass,
+      suite: result.suite,
       authKeyB64: result.authKeyB64,
     };
     const client = new SharingClient({
@@ -574,7 +575,7 @@ async function saveOwnVault(
     if (result.serverNs != null)
       url.searchParams.set("server_ns", result.serverNs);
     const headers: Record<string, string> = {
-      ...credentialHeaders(result.authKeyB64, result.serverPass),
+      ...credentialHeaders(result.authKeyB64, result.serverPass, result.suite),
       "Content-Type": "application/octet-stream",
     };
     if (result.synced.etag != null) headers["If-Match"] = result.synced.etag;
@@ -592,6 +593,7 @@ async function saveOwnVault(
         result.serverNs,
         result.serverPass,
         result.authKeyB64,
+        result.suite,
       );
       if (!latest.ok)
         return { ok: false, message: `Couldn't save ${latest.message}` };
@@ -619,7 +621,7 @@ async function saveOwnVault(
       continue;
     }
     if (!response.ok) {
-      const error = await describeError(response);
+      const error = await describeError(response, result.suite);
       return error.type === "E_AUTH"
         ? PASSWORD_CHANGED
         : { ok: false, message: `Couldn't save ${error.message}` };

@@ -44,6 +44,9 @@ pub async fn route(
         return e;
     }
 
+    let Some(suite) = crate::routes::base::kdf_header(&req, "Passman-Kdf") else {
+        return HttpResponse::BadRequest().json(json!({"type":"update-required"}));
+    };
     let password = match validate_password(&auth_key, AUTH_KEY_HEADER) {
         Err(e) => return e,
         Ok(o) => o,
@@ -88,7 +91,7 @@ pub async fn route(
         user_locks.insert(username.clone(), new_lock);
     }
 
-    let udh = UserDataHeader::from_auth_key(&password);
+    let udh = UserDataHeader::from_auth_key(&password, suite);
 
     let write_file_path = app_state.server_data_dir.join(format!(".{}.tmp", username));
     let mut accum_total_len = 0u64;

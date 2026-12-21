@@ -43,8 +43,9 @@ export function deriveKey(password: string, salt: Uint8Array): Uint8Array {
 export function deriveAccountKeys(
   username: string,
   password: string,
+  suite: number,
 ): { authKey: Uint8Array; encryptionKey: Uint8Array } {
-  const keys = account_keys(username, password);
+  const keys = account_keys(username, password, suite);
   return {
     authKey: keys.slice(0, SALT_LEN),
     encryptionKey: keys.slice(SALT_LEN),

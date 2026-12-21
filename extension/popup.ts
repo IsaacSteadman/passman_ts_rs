@@ -188,6 +188,7 @@ async function refresh(): Promise<void> {
     current.serverNs,
     current.serverPass,
     current.authKeyB64,
+    current.suite,
   );
   if (session !== current) return;
   if (!download.ok) {
@@ -353,6 +354,7 @@ unlockForm.addEventListener("submit", async (event) => {
     const username = field(unlockForm, "username").value;
     const serverPass = field(unlockForm, "server_pass").value;
     const serverNs = field(unlockForm, "server_ns").value;
+    const pinId = JSON.stringify([origin, username]);
     setServerOrigin(origin);
     const result = await unlockWithPassword(
       username,
@@ -360,19 +362,28 @@ unlockForm.addEventListener("submit", async (event) => {
       serverPass,
       field(unlockForm, "password").value,
       false,
+      (await loadSettings()).pins?.[pinId] ?? 0,
     );
     if (typeof result === "string") {
       setStatus(result);
       return;
     }
     field(unlockForm, "password").value = "";
-    settings = { ...settings, server: origin, username, serverNs, serverPass };
+    settings = {
+      ...settings,
+      pins: { ...settings.pins, [pinId]: result.suite },
+      server: origin,
+      username,
+      serverNs,
+      serverPass,
+    };
     await saveSettings(settings);
     session = {
       server: origin,
       username,
       serverNs: serverNs || null,
       serverPass,
+      suite: result.suite,
       authKeyB64: result.authKeyB64,
       encryptionKey: toBase64Url(result.encryptionKey),
       vault: toBase64Url(result.synced.blob),
@@ -690,7 +701,11 @@ async function saveVault(change: (data: VaultRoot) => string): Promise<string> {
     if (current.serverNs != null)
       url.searchParams.set("server_ns", current.serverNs);
     const headers: Record<string, string> = {
-      ...credentialHeaders(current.authKeyB64, current.serverPass),
+      ...credentialHeaders(
+        current.authKeyB64,
+        current.serverPass,
+        current.suite,
+      ),
       "Content-Type": "application/octet-stream",
     };
     if (current.etag != null) headers["If-Match"] = current.etag;
@@ -707,6 +722,7 @@ async function saveVault(change: (data: VaultRoot) => string): Promise<string> {
         current.serverNs,
         current.serverPass,
         current.authKeyB64,
+        current.suite,
       );
       if (!latest.ok) return `Couldn't save ${latest.message}`;
       let decoded: VaultRoot;
@@ -725,7 +741,7 @@ async function saveVault(change: (data: VaultRoot) => string): Promise<string> {
       continue;
     }
     if (!response.ok) {
-      const error = await describeError(response);
+      const error = await describeError(response, current.suite);
       if (error.type === "E_AUTH") {
         await lock(
           "The password was changed in another session. Unlock with the new one.",

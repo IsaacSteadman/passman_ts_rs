@@ -139,9 +139,11 @@ async function open(page: Page, data: unknown, remember = false) {
   );
   wasm.initSync({ module: readFileSync(join(pkg, "passman_crypto_bg.wasm")) });
   const username = "compat" + Date.now() + Math.floor(Math.random() * 10000);
-  const keys = (pass: string) => wasm.account_keys(username, pass);
+  const keys = (pass: string) => wasm.account_keys(username, pass, 1);
   const initial = keys(password);
   const headers = (key: Uint8Array) => ({
+    "Passman-Kdf": "1",
+    "Passman-New-Kdf": "1",
     "Passman-Auth-Key": Buffer.from(key.slice(0, 64)).toString("base64url"),
     "Passman-Server-Pass": "test",
   });

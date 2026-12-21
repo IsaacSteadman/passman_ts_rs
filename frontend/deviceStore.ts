@@ -14,6 +14,7 @@ import { currentFormat, type VaultFormat, checkVault } from "./vaultFormat";
 // encrypted, so the lock screen can list it before anything is unlocked.
 
 export interface RememberedAccount {
+  suite: number;
   id: string;
   username: string;
   serverNs: string | null;
@@ -57,6 +58,7 @@ export interface CachedSharedVault extends VaultFormat {
 /** What biometric unlock stores for an account (see keyProtector.ts). The
  *  shape depends on the protector, so it's opaque here. */
 export interface StoredUnlockKey {
+  suite: number;
   id: string;
 }
 
@@ -308,4 +310,41 @@ export async function requestPersistentStorage(): Promise<void> {
   } catch {
     // not supported
   }
+}
+
+// Keep a minimal high-water mark even when the user doesn't cache a vault.
+// Separate from the versioned cache so online-only unlock still checks it.
+// Store no credentials. A readwrite transaction serializes concurrent tabs.
+export async function suitePin(
+  origin: string,
+  username: string,
+  used = 0,
+): Promise<number> {
+  // The namespace selects a server access policy. The account file and
+  // derivation are per username, so changing that policy must not reset a pin.
+  const key = JSON.stringify([origin, username]);
+  return new Promise((resolve, reject) => {
+    const open = indexedDB.open("passman-kdf", 1);
+    open.onupgradeneeded = () => open.result.createObjectStore("pins");
+    open.onerror = () => reject(storageError(open.error));
+    open.onsuccess = () => {
+      const db = open.result;
+      const tx = db.transaction("pins", used ? "readwrite" : "readonly");
+      const pins = tx.objectStore("pins");
+      const read = pins.get(key);
+      let highest = 0;
+      read.onsuccess = () => {
+        const old: unknown = read.result ?? 0;
+        if (typeof old !== "number" || !Number.isSafeInteger(old) || old < 0) {
+          tx.abort();
+          return;
+        }
+        highest = Math.max(old, used);
+        if (highest > old) pins.put(highest, key);
+      };
+      tx.onabort = () => reject(new Failure("invalid"));
+      tx.oncomplete = () => resolve(highest);
+      db.close();
+    };
+  });
 }

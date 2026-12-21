@@ -100,7 +100,7 @@ class Handler(BaseHTTPRequestHandler):
         size = int(self.headers.get("Content-Length", "0"))
         if size > 256 * 1024 * 1024:
             return self.send_error(413)
-        allowed = {"passman-auth-key", "passman-new-auth-key", "passman-server-pass",
+        allowed = {"passman-kdf", "passman-new-kdf", "passman-client", "passman-auth-key", "passman-new-auth-key", "passman-server-pass",
                    "x-passman-enrollment", "content-type", "if-match", "if-none-match"}
         headers = {k: v for k, v in self.headers.items() if k.lower() in allowed}
         conn = http.client.HTTPSConnection(self.server.upstream, timeout=90)

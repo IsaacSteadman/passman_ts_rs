@@ -26,20 +26,23 @@ export class ServerError extends Failure {
     readonly status: number,
     readonly type: string | null,
     detail: string,
+    readonly suite?: unknown,
+    refusal?: Failure,
   ) {
     const kind =
-      status === 426 || type === "update-required"
+      type === "kdf-mismatch" || status === 426 || type === "update-required"
         ? "update"
         : type === "E_AUTH" || type === "E_SERVER_NS"
           ? "credentials"
           : "server";
     super(
-      kind,
-      kind === "server"
-        ? `${messages.server} (${status}) ${detail}`
-        : kind === "credentials" && type === "E_SERVER_NS"
-          ? "Check the server password and namespace."
-          : messages[kind],
+      refusal?.kind ?? kind,
+      refusal?.message ??
+        (kind === "server"
+          ? `${messages.server} (${status}) ${detail}`
+          : kind === "credentials" && type === "E_SERVER_NS"
+            ? "Check the server password and namespace."
+            : messages[kind]),
     );
   }
 }
@@ -50,9 +53,11 @@ export async function describeError(response: Response): Promise<ServerError> {
   const text = await response.text();
   let type: string | null = null;
   let detail = text;
+  let suite: unknown;
   try {
     const body: unknown = JSON.parse(text);
     if (body && typeof body === "object") {
+      if ("suite" in body) suite = body.suite;
       if ("type" in body && typeof body.type === "string") type = body.type;
       if ("policy_message" in body && typeof body.policy_message === "string")
         detail = body.policy_message;
@@ -62,5 +67,5 @@ export async function describeError(response: Response): Promise<ServerError> {
   } catch {
     // The server or a proxy returned plain text.
   }
-  return new ServerError(response.status, type, detail);
+  return new ServerError(response.status, type, detail, suite);
 }

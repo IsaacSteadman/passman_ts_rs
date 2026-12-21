@@ -64,6 +64,7 @@ pub async fn route(
     let GetWillMutUser {
         base:
             GetUser {
+                udh: previous,
                 metadata,
                 read_file,
                 read_guard,
@@ -94,7 +95,13 @@ pub async fn route(
     if let Err(e) = check_if_match(&if_match, &current_etag) {
         return e;
     }
-    let udh = UserDataHeader::from_auth_key(&new_password);
+    let Some(suite) = crate::routes::base::kdf_header(&req, "Passman-New-Kdf") else {
+        return HttpResponse::BadRequest().json(json!({"type":"update-required"}));
+    };
+    if suite < previous.suite {
+        return HttpResponse::BadRequest().json(json!({"type":"update-required"}));
+    }
+    let udh = UserDataHeader::from_auth_key(&new_password, suite);
     let write_guard = match OwnedRwLockReadGuard::upgrade(read_guard).await {
         Err(_) => {
             eprintln!(

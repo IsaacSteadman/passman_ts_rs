@@ -26,11 +26,20 @@ pub fn hash_size() -> usize {
     HASH_SIZE
 }
 
+/// Only compiled suites can select parameters. On unlock of an older account,
+/// derive the newest keys and rotate via the password-change request.
+/// Retire weak suites from normal login. Only an explicit user-confirmed
+/// upgrade may use them, since a fresh device cannot detect a lying server.
+pub const MIN_KDF: u32 = 1;
+pub fn supported_kdf(id: u32) -> bool {
+    id >= MIN_KDF && matches!(id, 1)
+}
+
 /// A cloneable snapshot of the Argon2 parameters used by passman.
 /// Call [`Argon2Params::make`] to produce a ready-to-use [`argon2::Argon2`]
 /// instance.
 #[derive(Clone)]
-pub struct Argon2Params {
+struct Argon2Params {
     pub algo: argon2::Algorithm,
     pub ver: argon2::Version,
     pub params: argon2::Params,
@@ -201,9 +210,10 @@ impl Drop for AccountKeys {
 }
 
 /// The Argon2 salt of `username`'s account.
-fn account_salt(username: &str) -> [u8; HASH_SIZE] {
+fn account_salt(username: &str, suite: u32) -> [u8; HASH_SIZE] {
     Sha512::new()
         .chain_update(b"passman account salt v2\0")
+        .chain_update(suite.to_le_bytes())
         .chain_update(ACCOUNT_ARGON2_SALT)
         .chain_update((username.len() as u64).to_le_bytes())
         .chain_update(username.as_bytes())
@@ -215,12 +225,24 @@ fn account_salt(username: &str) -> [u8; HASH_SIZE] {
 /// auth and encryption keys with HKDF. The server only ever sees the auth
 /// key, from which the encryption key can't be computed; guessing the
 /// password takes one Argon2id per guess either way.
-pub fn derive_account_keys(username: &str, password: &str) -> anyhow::Result<AccountKeys> {
+pub fn derive_account_keys(
+    username: &str,
+    password: &str,
+    suite: u32,
+) -> anyhow::Result<AccountKeys> {
+    anyhow::ensure!(supported_kdf(suite), "Update Passman to use this KDF");
+    account_keys_for_suite(username, password, suite)
+}
+fn account_keys_for_suite(
+    username: &str,
+    password: &str,
+    suite: u32,
+) -> anyhow::Result<AccountKeys> {
     let mut master = Zeroizing::new([0u8; HASH_SIZE]);
     derive_into(
         &Argon2Params::new()?.make(),
         password,
-        &account_salt(username),
+        &account_salt(username, suite),
         &mut master[..],
     )
     .map_err(|e| anyhow::anyhow!("Argon2 failed: {e:?}"))?;
@@ -230,10 +252,20 @@ pub fn derive_account_keys(username: &str, password: &str) -> anyhow::Result<Acc
         auth_key: [0; HASH_SIZE],
         encryption_key: [0; HASH_SIZE],
     };
-    hkdf.expand(b"passman auth key v2", &mut keys.auth_key)
-        .map_err(|_| anyhow::anyhow!("HKDF failed"))?;
-    hkdf.expand(b"passman encryption key v2", &mut keys.encryption_key)
-        .map_err(|_| anyhow::anyhow!("HKDF failed"))?;
+    hkdf.expand(
+        &[b"passman auth key v2".as_slice(), &suite.to_le_bytes()].concat(),
+        &mut keys.auth_key,
+    )
+    .map_err(|_| anyhow::anyhow!("HKDF failed"))?;
+    hkdf.expand(
+        &[
+            b"passman encryption key v2".as_slice(),
+            &suite.to_le_bytes(),
+        ]
+        .concat(),
+        &mut keys.encryption_key,
+    )
+    .map_err(|_| anyhow::anyhow!("HKDF failed"))?;
     Ok(keys)
 }
 
@@ -252,8 +284,11 @@ pub fn auth_key_hash(auth_key: &[u8]) -> [u8; HASH_SIZE] {
 
 /// The auth key followed by the encryption key ([`HASH_SIZE`] bytes each).
 #[wasm_bindgen]
-pub fn account_keys(username: &str, password: &str) -> Result<Vec<u8>, JsError> {
-    let keys = derive_account_keys(username, password).map_err(js_err)?;
+pub fn account_keys(username: &str, password: &str, suite: f64) -> Result<Vec<u8>, JsError> {
+    if suite != f64::from(suite as u32) {
+        return Err(JsError::new("Invalid KDF"));
+    }
+    let keys = derive_account_keys(username, password, suite as u32).map_err(js_err)?;
     let mut out = Vec::with_capacity(2 * HASH_SIZE);
     out.extend_from_slice(&keys.auth_key);
     out.extend_from_slice(&keys.encryption_key);
@@ -644,14 +679,14 @@ mod known_answer {
 
     #[test]
     fn account_keys_known_answer() {
-        let bytes = account_keys("alice", "test password").unwrap();
+        let bytes = account_keys("alice", "test password", 1.0).unwrap();
         assert_eq!(
             bytes.iter().map(|b| format!("{b:02x}")).collect::<String>(),
             concat!(
-                "f12a0031797e2c0fa70cee437d7785222534f3a000ab93d5b4d036df6aebe0d2",
-                "f355b5f3cbab988db7accd2f9edd7b75b729ea1d57927600bb1d7452e48ddb11",
-                "8f2f16b998d0c6381d2367d120ada14ed567eacf6261b7e61712ce2ba49b60bc",
-                "4424a59a69a3a80b4055f7140a8085b32934eb407c46931920d84d5c1f6b4c21",
+                "cd04690c581b9fe46fd15818410d82884cc46c0dbcb3183c1a6e3a0177ed425a",
+                "c2f33a1dad360785a28f49511cbafa5de957cf5a1f2c6c1a766ce980fe5ea111",
+                "7350ab72d425489d0a97b046466b87e48ae8c399a76e91713945f7fe5a512169",
+                "b4669e9a276061bcb2db2b5f40184dee6751d1719bac6ca88c5536cbad8c78d3",
             )
         );
     }

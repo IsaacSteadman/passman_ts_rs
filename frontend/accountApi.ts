@@ -1,9 +1,9 @@
-import { Failure, describeError } from "./failure";
+import { Failure } from "./failure";
 // Requests to the server's account routes (boot release, push), with the
 // unlocked account's credentials.
 
 import type { Session } from "./contentArea";
-import { credentialHeaders } from "./loginArea";
+import { credentialHeaders, describeError } from "./loginArea";
 import { serverFetch, serverUrl } from "./serverOrigin";
 
 export { ServerError as ApiError } from "./failure";
@@ -21,7 +21,11 @@ export async function accountRequest(
   const response = await serverFetch(url, {
     method,
     headers: {
-      ...credentialHeaders(session.authKeyB64, session.serverPass),
+      ...credentialHeaders(
+        session.authKeyB64,
+        session.serverPass,
+        session.suite,
+      ),
       ...(body === undefined ? {} : { "Content-Type": "application/json" }),
     },
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -29,6 +33,6 @@ export async function accountRequest(
   }).catch(() => {
     throw new Failure("offline");
   });
-  if (!response.ok) throw await describeError(response);
+  if (!response.ok) throw await describeError(response, session.suite);
   return response;
 }

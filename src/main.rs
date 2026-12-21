@@ -252,7 +252,7 @@ mod tests {
         if let Some((_, key)) = KEYS.lock().unwrap().iter().find(|(k, _)| *k == id) {
             return key.clone();
         }
-        let keys = passman_crypto::derive_account_keys(username, password).unwrap();
+        let keys = passman_crypto::derive_account_keys(username, password, 1).unwrap();
         let key = sharing::b64_encode(&keys.auth_key);
         KEYS.lock().unwrap().push((id, key.clone()));
         key
@@ -299,7 +299,9 @@ mod tests {
 
     /// Adds the credential headers the frontend sends.
     fn with_credentials(req: test::TestRequest, auth_key: &str) -> test::TestRequest {
-        req.insert_header((routes::base::AUTH_KEY_HEADER, auth_key))
+        req.insert_header(("Passman-Kdf", "1"))
+            .insert_header(("Passman-New-Kdf", "1"))
+            .insert_header((routes::base::AUTH_KEY_HEADER, auth_key))
             .insert_header((routes::base::SERVER_PASS_HEADER, "testpass"))
     }
 
@@ -710,6 +712,8 @@ mod tests {
                 None => "testpass",
             };
             req.uri(&uri)
+                .insert_header(("Passman-Kdf", "1"))
+                .insert_header(("Passman-New-Kdf", "1"))
                 .insert_header((routes::base::AUTH_KEY_HEADER, self.auth_key.as_str()))
                 .insert_header((routes::base::SERVER_PASS_HEADER, server_pass))
         }
@@ -1656,6 +1660,8 @@ mod tests {
         for _ in 0..10 {
             let req = test::TestRequest::get()
                 .uri("/pass-table?username=nobody")
+                .insert_header(("Passman-Kdf", "1"))
+                .insert_header(("Passman-New-Kdf", "1"))
                 .insert_header((routes::base::AUTH_KEY_HEADER, right.as_str()))
                 .insert_header((routes::base::SERVER_PASS_HEADER, "nope"))
                 .insert_header(("X-Real-IP", "203.0.113.9"))

@@ -1,10 +1,18 @@
+import { chooseSuite, newestSuite } from "./kdf";
 import { checkRecord } from "./deviceFormat";
-import { Failure, messages, describeError, type FailureKind } from "./failure";
+import {
+  Failure,
+  messages,
+  describeError as parseError,
+  ServerError,
+  type FailureKind,
+} from "./failure";
 import { checkVault, forWrite } from "./vaultFormat";
 import {
   accountId,
   deviceStorageAvailable,
   getAccount,
+  suitePin,
   getVault,
   type CachedVault,
 } from "./deviceStore";
@@ -31,6 +39,7 @@ export interface LoginResult {
   username: string;
   serverPass: string;
   serverNs: string | null;
+  suite: number;
   authKeyB64: string;
   /** Full 64-byte Argon2 output — XChaCha20 uses only the first 32 bytes. */
   encryptionKey: Uint8Array;
@@ -72,9 +81,16 @@ export function decodeVault(
 export async function deriveUserKeys(
   username: string,
   password: string,
-): Promise<{ authKeyB64: string; encryptionKey: Uint8Array }> {
-  const { authKey, encryptionKey } = deriveAccountKeys(username, password);
-  return { authKeyB64: toBase64Url(authKey), encryptionKey };
+  suite: number,
+  pinned = 0,
+): Promise<UserKeys> {
+  chooseSuite({ reported: suite, pinned });
+  const { authKey, encryptionKey } = deriveAccountKeys(
+    username,
+    password,
+    suite,
+  );
+  return { suite, authKeyB64: toBase64Url(authKey), encryptionKey };
 }
 
 /** The server sent an older version of the vault than one this device has
@@ -123,14 +139,30 @@ export function sealVault(
 export function credentialHeaders(
   authKeyB64: string,
   serverPass: string,
+  suite: number,
 ): Record<string, string> {
   return {
+    "Passman-Kdf": String(chooseSuite({ reported: suite })),
     "Passman-Auth-Key": authKeyB64,
     "Passman-Server-Pass": encodeURIComponent(serverPass),
   };
 }
 
-export { describeError };
+// Sessions have already authenticated with this suite. Only a password
+// login can negotiate another one, using its actual pre-login pin below.
+export async function describeError(response: Response, sent: number) {
+  const error = await parseError(response);
+  if (error.type === "kdf-mismatch") {
+    try {
+      chooseSuite({ reported: error.suite, pinned: sent, sent });
+    } catch (e) {
+      if (e instanceof Failure)
+        return new ServerError(error.status, error.type, "", error.suite, e);
+      throw e;
+    }
+  }
+  return error;
+}
 
 export type Download =
   | {
@@ -144,6 +176,7 @@ export type Download =
       /** "offline": the server couldn't be reached; "credentials": the server
        *  rejected the auth key (wrong password, or changed in another
        *  session). */
+      reported?: unknown;
       reason: FailureKind;
       type?: string | null;
       message: string;
@@ -155,18 +188,24 @@ export async function downloadVault(
   serverNs: string | null,
   serverPass: string,
   authKeyB64: string,
+  suite: number,
 ): Promise<Download> {
   const url = serverUrl("/pass-table");
   url.searchParams.set("username", username);
   if (serverNs != null) url.searchParams.set("server_ns", serverNs);
   try {
     const response = await serverFetch(url, {
-      headers: credentialHeaders(authKeyB64, serverPass),
+      headers: credentialHeaders(authKeyB64, serverPass, suite),
       cache: "no-store",
     });
     if (!response.ok) {
-      const { message, type, kind } = await describeError(response);
-      return { ok: false, reason: kind, type, message };
+      const {
+        message,
+        type,
+        kind,
+        suite: reported,
+      } = await describeError(response, suite);
+      return { ok: false, reason: kind, type, message, reported };
     }
     return {
       ok: true,
@@ -206,6 +245,7 @@ function decodeCached(
 }
 
 export interface UserKeys {
+  suite: number;
   authKeyB64: string;
   encryptionKey: Uint8Array;
 }
@@ -218,14 +258,32 @@ export async function unlockWithPassword(
   serverPass: string,
   password: string,
   remember: boolean,
+  extensionPin?: number,
 ): Promise<LoginResult | string> {
-  let keys: UserKeys;
   try {
-    keys = await deriveUserKeys(username, password);
+    const id = accountId(username, serverNs);
+    const pinned = Math.max(
+      extensionPin ?? 0,
+      (await getAccount(id))?.suite ?? 0,
+      await suitePin(serverUrl("/").origin, username),
+    );
+    const suite = chooseSuite({
+      reported: pinned && pinned <= newestSuite ? pinned : newestSuite,
+      pinned,
+    });
+    const keys = await deriveUserKeys(username, password, suite, pinned);
+    return await unlockWithKeys(
+      username,
+      serverNs,
+      serverPass,
+      keys,
+      remember,
+      password,
+      pinned,
+    );
   } catch (e) {
-    return `Key derivation failed: ${e}`;
+    return e instanceof Failure ? e.message : String(e);
   }
-  return unlockWithKeys(username, serverNs, serverPass, keys, remember);
 }
 
 /**
@@ -240,12 +298,23 @@ export async function unlockWithKeys(
   serverPass: string,
   keys: UserKeys,
   remember: boolean,
+  password?: string,
+  pin = 0,
+  retried = false,
 ): Promise<LoginResult | string> {
-  const { authKeyB64, encryptionKey } = keys;
+  const { authKeyB64, encryptionKey, suite } = keys;
   const id = accountId(username, serverNs);
   let account, cached;
   try {
     account = await getAccount(id);
+    pin = Math.max(
+      pin,
+      account?.suite ?? 0,
+      await suitePin(serverUrl("/").origin, username),
+    );
+    if (password === undefined && suite !== account?.suite)
+      return "Unlock with your password and enroll biometric unlock again.";
+    chooseSuite({ reported: suite, pinned: pin });
     cached = account && (await getVault(id));
   } catch (e) {
     return e instanceof Failure ? e.message : String(e);
@@ -254,7 +323,14 @@ export async function unlockWithKeys(
   // the server password isn't asked for again when unlocking a remembered
   // account
   serverPass ||= account?.serverPass ?? "";
-  const result = { username, serverNs, serverPass, authKeyB64, encryptionKey };
+  const result = {
+    username,
+    serverNs,
+    serverPass,
+    authKeyB64,
+    encryptionKey,
+    suite,
+  };
 
   if (cached) {
     try {
@@ -281,8 +357,39 @@ export async function unlockWithKeys(
     serverNs,
     serverPass,
     authKeyB64,
+    suite,
   );
   if (!download.ok) {
+    if (download.type === "kdf-mismatch") {
+      try {
+        // A different tab may have upgraded the account during the request.
+        pin = Math.max(
+          pin,
+          (await getAccount(id))?.suite ?? 0,
+          await suitePin(serverUrl("/").origin, username),
+        );
+        const next = chooseSuite({
+          reported: download.reported,
+          pinned: pin,
+          sent: suite,
+        });
+        if (password === undefined)
+          return "Unlock with your password and enroll biometric unlock again.";
+        if (retried) return messages.invalid;
+        return await unlockWithKeys(
+          username,
+          serverNs,
+          serverPass,
+          await deriveUserKeys(username, password, next, pin),
+          remember,
+          password,
+          pin,
+          true,
+        );
+      } catch (e) {
+        return e instanceof Failure ? e.message : String(e);
+      }
+    }
     if (cached && download.reason === "offline")
       return "Wrong password. (If it was changed on another device, connect to the internet to unlock with the new one.)";
     if (download.reason === "credentials" || download.reason === "update")
@@ -297,6 +404,10 @@ export async function unlockWithKeys(
   let data: VaultRoot;
   try {
     data = decodeVault(encryptionKey, download.blob);
+    chooseSuite({
+      reported: suite,
+      pinned: await suitePin(serverUrl("/").origin, username, suite),
+    });
   } catch (e) {
     return e instanceof Failure ? e.message : messages.invalid;
   }

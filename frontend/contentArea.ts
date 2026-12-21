@@ -1,3 +1,4 @@
+import { newestSuite, chooseSuite } from "./kdf";
 import { Failure, messages } from "./failure";
 import { classifyTable } from "./tableFormat";
 import { classifyVault, forWrite, readOnlyMessage } from "./vaultFormat";
@@ -6,6 +7,7 @@ import {
   accountId,
   forgetAccount,
   putAccount,
+  suitePin,
   putVault,
   requestPersistentStorage,
 } from "./deviceStore";
@@ -74,6 +76,7 @@ export interface Session {
   username: string;
   serverNs: string | null;
   serverPass: string;
+  suite: number;
   authKeyB64: string;
 }
 
@@ -107,6 +110,7 @@ export function initContentArea(
 
   let currentEncryptionKey: Uint8Array | null = null;
   let currentUsername: string | null = null;
+  let currentSuite = newestSuite;
   let currentAuthKeyB64: string | null = null;
   let currentServerPass: string | null = null;
   let currentServerNs: string | null = null;
@@ -220,6 +224,7 @@ export function initContentArea(
       currentServerNs,
       currentServerPass,
       currentAuthKeyB64,
+      currentSuite,
     );
     if (!download.ok) {
       if (download.reason === "offline") return offlineMessage();
@@ -387,7 +392,11 @@ export function initContentArea(
             url.searchParams.set("server_ns", currentServerNs);
 
           const headers: Record<string, string> = {
-            ...credentialHeaders(currentAuthKeyB64, currentServerPass),
+            ...credentialHeaders(
+              currentAuthKeyB64,
+              currentServerPass,
+              currentSuite,
+            ),
             "Content-Type": "application/octet-stream",
             "Content-Length": String(blob.byteLength),
           };
@@ -412,7 +421,7 @@ export function initContentArea(
             continue;
           }
           if (!response.ok) {
-            const error = await describeError(response);
+            const error = await describeError(response, currentSuite);
             if (error.type === "E_AUTH") {
               showPasswordChanged();
               return;
@@ -517,7 +526,12 @@ export function initContentArea(
     if (currentUsername == null || currentServerPass == null) return "";
     let keys: { authKeyB64: string; encryptionKey: Uint8Array };
     try {
-      keys = await deriveUserKeys(currentUsername, password);
+      keys = await deriveUserKeys(
+        currentUsername,
+        password,
+        currentSuite,
+        currentSuite,
+      );
     } catch (e) {
       return `Key derivation failed: ${e}`;
     }
@@ -526,6 +540,7 @@ export function initContentArea(
       currentServerNs,
       currentServerPass,
       keys.authKeyB64,
+      currentSuite,
     );
     if (!download.ok) {
       if (download.type === "E_AUTH") return messages.credentials;
@@ -585,6 +600,7 @@ export function initContentArea(
       currentServerNs,
       currentServerPass,
       currentAuthKeyB64,
+      currentSuite,
     );
     if (!download.ok) {
       if (download.reason === "offline") return null;
@@ -1156,9 +1172,16 @@ export function initContentArea(
       ({ authKeyB64: oldAuthKeyB64 } = await deriveUserKeys(
         currentUsername,
         currentPass,
+        currentSuite,
+        currentSuite,
       ));
       ({ authKeyB64: newAuthKeyB64, encryptionKey: newEncryptionKey } =
-        await deriveUserKeys(currentUsername, newPass));
+        await deriveUserKeys(
+          currentUsername,
+          newPass,
+          newestSuite,
+          currentSuite,
+        ));
     } catch (e) {
       chgPassStatus.textContent = `Key derivation failed: ${e}`;
       return;
@@ -1198,7 +1221,8 @@ export function initContentArea(
           response = await serverFetch(url, {
             method: "PUT",
             headers: {
-              ...credentialHeaders(oldAuthKeyB64, serverPass),
+              ...credentialHeaders(oldAuthKeyB64, serverPass, currentSuite),
+              "Passman-New-Kdf": String(newestSuite),
               "Passman-New-Auth-Key": newAuthKeyB64,
               "Content-Type": "application/octet-stream",
               "Content-Length": String(blob.byteLength),
@@ -1221,10 +1245,11 @@ export function initContentArea(
           continue;
         }
         if (!response.ok) {
-          chgPassStatus.textContent = `Change password failed ${(await describeError(response)).message}`;
+          chgPassStatus.textContent = `Change password failed ${(await describeError(response, currentSuite)).message}`;
           return;
         }
 
+        currentSuite = newestSuite;
         currentAuthKeyB64 = newAuthKeyB64;
         currentEncryptionKey = newEncryptionKey;
         currentEtag = response.headers.get("ETag");
@@ -1346,10 +1371,13 @@ export function initContentArea(
    *  biometric unlock still holds the old ones until it is confirmed again. */
   async function keysChanged(): Promise<void> {
     if (currentUsername == null) return;
+    const id = accountId(currentUsername, currentServerNs);
     try {
-      await keyProtector.invalidate(
-        accountId(currentUsername, currentServerNs),
-      );
+      await Promise.all([
+        suitePin(serverUrl("/").origin, currentUsername, currentSuite),
+        keyProtector.invalidate(id),
+        remembered && rememberAccount(),
+      ]);
     } catch (e) {
       biometricMessage.textContent = `⚠ ${e}`;
     }
@@ -1369,6 +1397,7 @@ export function initContentArea(
     biometricMessage.textContent = "Waiting for biometrics…";
     const id = accountId(currentUsername, currentServerNs);
     const secrets = {
+      suite: currentSuite,
       authKeyB64: currentAuthKeyB64,
       encryptionKey: currentEncryptionKey,
     };
@@ -1408,6 +1437,7 @@ export function initContentArea(
         username: currentUsername,
         serverNs: currentServerNs,
         serverPass: currentServerPass,
+        suite: currentSuite,
         lastUsed: Date.now(),
       });
     } catch (e) {
@@ -1561,6 +1591,7 @@ export function initContentArea(
         username: currentUsername,
         serverNs: currentServerNs,
         serverPass: currentServerPass,
+        suite: currentSuite,
         authKeyB64: currentAuthKeyB64,
       };
     },
@@ -1610,6 +1641,7 @@ export function initContentArea(
       username,
       serverPass,
       serverNs,
+      suite,
       authKeyB64,
       encryptionKey,
       synced,
@@ -1621,6 +1653,7 @@ export function initContentArea(
     }: LoginResult): void {
       currentEncryptionKey = encryptionKey;
       currentUsername = username;
+      currentSuite = chooseSuite({ reported: suite });
       currentAuthKeyB64 = authKeyB64;
       currentServerPass = serverPass;
       currentServerNs = serverNs;
@@ -1638,8 +1671,8 @@ export function initContentArea(
       renderLockSettings();
       themeSelect.value = loadTheme();
       autoLock.start();
-      if (remember) void rememberAccount();
       if (changed) void keysChanged();
+      else if (remember) void rememberAccount();
       // the copy on this device may be out of date
       if (fromCache) void syncWithServer();
     },

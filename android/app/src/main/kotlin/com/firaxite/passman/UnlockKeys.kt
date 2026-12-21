@@ -33,6 +33,13 @@ object UnlockKeys {
     private const val KEYSTORE = "AndroidKeyStore"
     private const val TRANSFORMATION = "AES/GCM/NoPadding"
 
+    // Bind the account and its KDF to the wrapped secrets. The encrypted
+    // payload repeats the suite for comparison with the device's pin.
+    fun associatedData(account: String, suite: Int): ByteArray {
+        require(suite == 1) { "Update Passman to use this key" }
+        return "passman-unlock-$suite:$account".toByteArray()
+    }
+
     fun available(context: Context): Boolean =
         context.getSystemService(BiometricManager::class.java)
             .canAuthenticate(BIOMETRIC_STRONG) == BiometricManager.BIOMETRIC_SUCCESS

@@ -35,7 +35,14 @@ export function changeRecord(
   const request = records.get(id);
   request.onsuccess = () => {
     const old: unknown = request.result;
-    if (old !== undefined && !currentRecord(old)) {
+    if (
+      old !== undefined &&
+      (!currentRecord(old) ||
+        (value &&
+          "suite" in value &&
+          typeof value.suite === "number" &&
+          (old as { suite: number }).suite > value.suite))
+    ) {
       tx.abort();
       return;
     }

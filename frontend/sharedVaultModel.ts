@@ -23,7 +23,7 @@ import {
   putSharedVault,
   sharedVaultCacheId,
 } from "./deviceStore";
-import { credentialHeaders } from "./loginArea";
+import { credentialHeaders, describeError } from "./loginArea";
 import { mergeVaults, valuesEqual, withoutEntries } from "./merge";
 import type { HistoryEntry, SharingContact, SharingData } from "./PassTable";
 import {
@@ -151,7 +151,11 @@ export class SharingClient {
     for (const [k, v] of Object.entries(init.query ?? {}))
       url.searchParams.set(k, v);
     const headers: Record<string, string> = {
-      ...credentialHeaders(session.authKeyB64, session.serverPass),
+      ...credentialHeaders(
+        session.authKeyB64,
+        session.serverPass,
+        session.suite,
+      ),
       ...init.headers,
     };
     let body: BodyInit | undefined;
@@ -174,6 +178,10 @@ export class SharingClient {
       throw new OfflineError();
     }
     if (started !== this.generation) throw new OfflineError();
+    if (response.status === 409) {
+      const error = await describeError(response.clone(), session.suite);
+      if (error.type === "kdf-mismatch") throw error;
+    }
     return response;
   }
 

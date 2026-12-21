@@ -972,11 +972,11 @@ mod tests {
 
     #[test]
     fn account_keys_are_split_from_one_derivation() {
-        let k = crate::derive_account_keys("alice", "pw").unwrap();
+        let k = crate::derive_account_keys("alice", "pw", 1).unwrap();
         assert_ne!(k.auth_key, k.encryption_key);
-        let again = crate::derive_account_keys("alice", "pw").unwrap();
+        let again = crate::derive_account_keys("alice", "pw", 1).unwrap();
         assert_eq!(k.auth_key, again.auth_key);
-        let other = crate::derive_account_keys("alicf", "pw").unwrap();
+        let other = crate::derive_account_keys("alicf", "pw", 1).unwrap();
         assert_ne!(k.auth_key, other.auth_key);
         assert_ne!(crate::auth_key_hash(&k.auth_key), k.auth_key);
     }

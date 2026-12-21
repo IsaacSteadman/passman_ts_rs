@@ -17,7 +17,12 @@ import {
   UnlockError,
   type KeyProtector,
 } from "./keyProtector";
-import { deleteUnlockKey, getUnlockKey, putUnlockKey } from "./deviceStore";
+import {
+  getAccount,
+  deleteUnlockKey,
+  getUnlockKey,
+  putUnlockKey,
+} from "./deviceStore";
 import { fromBase64Url, toBase64Url } from "./passman_crypto_glue";
 import { setClipboardWriter } from "./PassTable";
 import { setFileSaver } from "./importExportPanel";
@@ -140,6 +145,7 @@ async function nativeFetch(url: string, init: RequestInit): Promise<Response> {
 // ── Biometric unlock with the Android Keystore ──────────────────────────────
 
 interface KeystoreUnlockKey {
+  suite: number;
   id: string;
   /** The Keystore key's alias; random, so it doesn't name the account. */
   alias: string;
@@ -200,12 +206,20 @@ const keystoreProtector: KeyProtector = {
   async status(accountId) {
     const record = await load(accountId);
     // the key never leaves this device
-    return record && { current: record.wrapped != null, synced: false };
+    return (
+      record && {
+        current:
+          record.wrapped != null &&
+          record.suite === (await getAccount(accountId))?.suite,
+        synced: false,
+      }
+    );
   },
 
   async protect(accountId, _label, secrets) {
     const record = (await load(accountId)) ?? {
       id: accountId,
+      suite: secrets.suite,
       alias: crypto.randomUUID(),
       wrapped: null,
     };
@@ -216,13 +230,18 @@ const keystoreProtector: KeyProtector = {
         {
           alias: record.alias,
           aad: accountId,
+          suite: secrets.suite,
           secret: toBase64Url(encodeSecrets(secrets)),
         },
       );
     } catch (e) {
       throw await biometricError(e, record);
     }
-    await store({ ...record, wrapped: { ...record.wrapped, ...wrapped } });
+    await store({
+      ...record,
+      suite: secrets.suite,
+      wrapped: { ...record.wrapped, ...wrapped },
+    });
   },
 
   async unlock(accountId) {
@@ -235,13 +254,17 @@ const keystoreProtector: KeyProtector = {
     try {
       ({ secret } = await callNative<{ secret: string }>("unprotect", {
         alias: record.alias,
-        aad: accountId,
         ...record.wrapped,
+        aad: accountId,
+        suite: record.suite,
       }));
     } catch (e) {
       throw await biometricError(e, record);
     }
-    return decodeSecrets(fromBase64Url(secret).buffer);
+    const secrets = decodeSecrets(fromBase64Url(secret).buffer);
+    if (secrets.suite !== record.suite)
+      throw new UnlockError("Enroll biometric unlock again.");
+    return secrets;
   },
 
   async invalidate(accountId) {
