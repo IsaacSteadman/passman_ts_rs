@@ -1,3 +1,4 @@
+import { currentFormat } from "../frontend/vaultFormat";
 import { test, expect } from "@playwright/test";
 import { mergeVaults } from "../frontend/merge";
 import type { PassTableData, VaultRoot } from "../frontend/PassTable";
@@ -25,7 +26,7 @@ function table(): PassTableData {
 }
 
 function vault(): VaultRoot {
-  return { tables: [table()], history: [] };
+  return { ...currentFormat, tables: [table()], history: [] };
 }
 
 function col(v: VaultRoot, colId: string) {
@@ -174,13 +175,13 @@ test.describe("mergeVaults", () => {
   });
 
   test("an addition with no neighbour on its side goes at the end", () => {
-    const empty: VaultRoot = { tables: [], history: [] };
+    const empty: VaultRoot = { ...currentFormat, tables: [], history: [] };
     const local: VaultRoot = {
-      tables: [{ id: "mine", name: "Mine", rowIds: [], columns: [] }],
+      ...currentFormat, tables: [{ id: "mine", name: "Mine", rowIds: [], columns: [] }],
       history: [],
     };
     const remote: VaultRoot = {
-      tables: [{ id: "theirs", name: "Theirs", rowIds: [], columns: [] }],
+      ...currentFormat, tables: [{ id: "theirs", name: "Theirs", rowIds: [], columns: [] }],
       history: [],
     };
     const { merged } = mergeVaults(empty, local, remote);

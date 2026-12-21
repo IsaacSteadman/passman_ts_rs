@@ -1,3 +1,4 @@
+import { currentFormat } from "../frontend/vaultFormat";
 import { test, expect } from "@playwright/test";
 import { createHash } from "node:crypto";
 import {
@@ -277,7 +278,7 @@ test.describe("passkeys", () => {
 test.describe("passkeys in the vault", () => {
   function vault(): VaultRoot {
     return {
-      tables: [
+      ...currentFormat, tables: [
         {
           id: "t1",
           name: "Logins",
@@ -371,7 +372,7 @@ test.describe("passkeys in the vault", () => {
   });
 
   test("a new table holds the site, username and passkey", async () => {
-    const data: VaultRoot = { tables: [], history: [] };
+    const data: VaultRoot = { ...currentFormat, tables: [], history: [] };
     expect(loginTables(data)).toEqual([]);
     const { passkey } = await register();
     savePasskey(data, passkey, "new");
