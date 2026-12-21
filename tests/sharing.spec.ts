@@ -1,3 +1,4 @@
+import { mergeVaults } from "../frontend/merge";
 import { test, expect, type Browser, type Page } from "@playwright/test";
 
 /**
@@ -397,4 +398,184 @@ test.describe("Shared vaults", () => {
       "Edited Offline",
     ]);
   });
+});
+
+test("a gap blocks manager rotation and preserves offline edits until verified re-acceptance", async ({
+  browser,
+}) => {
+  test.setTimeout(120_000);
+  const alice = await sharingUser(browser, { remember: true });
+  const bob = await sharingUser(browser);
+  const { page } = alice;
+  await verifyByQr(page, bob);
+  await createVault(page, "Trip");
+  const card = vaultCard(page, "Trip");
+  await savedShared(page, () =>
+    card.locator("button:has-text('Add Table')").click(),
+  );
+  await page.context().setOffline(true);
+  await renameTable(page, "Trip", 0, "Offline change");
+  await expect(card).toContainText("Offline — changes are kept");
+
+  // A second device creates two epochs and Bob signs a leave in the last.
+  const other = await browser.newPage();
+  await login(other, alice.name);
+  const remote = vaultCard(other, "Trip");
+  await remote.locator(":scope > summary").click();
+  await remote.locator("select[name='add-member']").selectOption(bob.name);
+  await remote.locator(".pm-add-member button:has-text('Add')").click();
+  await applyMembers(other, "Trip");
+  await member(other, "Trip", bob.name)
+    .locator("label:has-text('can edit') input")
+    .uncheck();
+  await applyMembers(other, "Trip");
+  await login(bob.page, bob.name);
+  const invitation = vaultCard(bob.page, "Trip");
+  await invitation.locator(":scope > summary").click();
+  bob.page.once("dialog", (dialog) => dialog.accept());
+  await invitation.locator("button[name=decline-invitation]").click();
+  await expect(invitation).toHaveCount(0);
+
+  // Simulate bounded retention. Even a valid signed leave must not trigger
+  // rotation when the server substitutes a standalone anchor for the chain.
+  const writes: string[] = [];
+  async function prune(target: Page) {
+    await target.route(/\/shared-vaults\/[0-9a-f]+\/records/, async (route) => {
+      if (route.request().method() !== "GET") return route.continue();
+      const response = await route.fetch();
+      const { records } = await response.json();
+      await route.fulfill({
+        response,
+        json: { from: 2, records: records.slice(-1) },
+      });
+    });
+    target.on("request", (request) => {
+      if (
+        /\/shared-vaults\/.*\/(version|records)/.test(request.url()) &&
+        request.method() !== "GET"
+      )
+        writes.push(request.method());
+    });
+  }
+  await prune(page);
+  await page.context().setOffline(false);
+  await expect(card).toContainText("missing member lists");
+  await expect(card.locator(".pm-card-name")).toHaveText(["Offline change"]);
+  await expect(card.locator("button:has-text('Add Table')")).toHaveCount(0);
+
+  // A fresh device has only the encrypted personal-vault checkpoint.
+  const fresh = await browser.newPage();
+  await prune(fresh);
+  await login(fresh, alice.name);
+  const pending = vaultCard(fresh, "Trip");
+  await expect(pending).toContainText("Invitation from");
+  await expect(pending.locator(".pm-card-name")).toHaveCount(0);
+  // Restarting the remembered device must not clear the review requirement.
+  await page.reload();
+  await page.click(`.pm-account:has-text('${alice.name}')`);
+  await page.fill("#unlock-password", PASSWORD);
+  await page.click("#remembered input[name='unlock']");
+  await card.locator(":scope > summary").click();
+  await expect(card.locator(".pm-card-name")).toHaveText(["Offline change"]);
+  page.once("dialog", (dialog) => dialog.dismiss());
+  const review = card.getByText("Review missing history");
+  await review.click();
+  await expect(review).toBeEnabled();
+  await expect(card).toContainText("Saving and rotation are blocked");
+  expect(writes).toEqual([]);
+
+  page.once("dialog", (dialog) => dialog.accept());
+  await savedShared(page, () => review.click());
+  await expect(card.locator(".pm-card-name")).toHaveText(["Offline change"]);
+  await expect(member(page, "Trip", bob.name)).toHaveCount(0);
+});
+
+// Supply an older or conflicting personal-vault entry before encryption.
+async function changeAcceptance(page: Page, legacy: boolean) {
+  await page.evaluate((numeric) => {
+    const encode = TextEncoder.prototype.encode;
+    TextEncoder.prototype.encode = function (input) {
+      if (input?.startsWith("{") && input.includes('"accepted"')) {
+        const data = JSON.parse(input);
+        if (data.sharing?.accepted) {
+          for (const id of Object.keys(data.sharing.accepted))
+            if (numeric) data.sharing.accepted[id] = data.sharing.accepted[id].seq;
+            else data.sharing.accepted[id].hash = "conflicting";
+          input = JSON.stringify(data);
+        }
+      }
+      return encode.call(this, input);
+    };
+  }, legacy);
+}
+
+test("a matching sequence with a different hash is an invitation", async ({
+  browser,
+}) => {
+  const { page, name } = await sharingUser(browser);
+  await changeAcceptance(page, false);
+  await createVault(page, "Fork");
+  const reader = await browser.newPage();
+  await login(reader, name);
+  await expect(vaultCard(reader, "Fork")).toContainText("Invitation from");
+});
+
+test("legacy numeric acceptance opens and upgrades on the next personal save", async ({
+  browser,
+}) => {
+  const { page, name } = await sharingUser(browser);
+  await changeAcceptance(page, true);
+  await createVault(page, "Legacy");
+
+  const reader = await browser.newPage();
+  await reader.addInitScript(() => {
+    const parse = JSON.parse;
+    JSON.parse = (input, reviver) => {
+      const data = parse(input, reviver);
+      if (data?.sharing?.accepted)
+        document.documentElement.dataset.acceptance = JSON.stringify(
+          Object.values(data.sharing.accepted)[0],
+        );
+      return data;
+    };
+  });
+  await login(reader, name);
+  await expect(vaultCard(reader, "Legacy")).toContainText("Can edit");
+  await expect(reader.locator("html")).toHaveAttribute("data-acceptance", "0");
+  const saved = reader.waitForResponse(
+    (r) =>
+      r.url().includes("/pass-table?") &&
+      r.request().method() === "PUT" &&
+      r.ok(),
+  );
+  await reader.click("button:has-text('Add Table')");
+  await saved;
+  await login(reader, name);
+  await expect(reader.locator("html")).toHaveAttribute(
+    "data-acceptance",
+    /"seq":0,"hash":"[^"]+"/,
+  );
+});
+
+test("merging personal vaults keeps the newest hash checkpoint", () => {
+  const latest = { seq: 4, hash: "latest" };
+  const personal = (accepted: number | typeof latest) => ({
+    tables: [],
+    history: [],
+    sharing: {
+      identitySecret: "same",
+      contacts: {},
+      accepted: { trip: accepted },
+    },
+  });
+  for (const older of [6, { seq: 2, hash: "older" }]) {
+    for (const [local, remote] of [[older, latest], [latest, older]]) {
+      const { merged } = mergeVaults(
+        personal(0),
+        personal(local),
+        personal(remote),
+      );
+      expect(merged.sharing?.accepted?.trip).toEqual(latest);
+    }
+  }
 });

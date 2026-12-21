@@ -118,9 +118,9 @@ export type SharingData = {
   identitySecret: string;
   contacts: Record<string, SharingContact>;
   /** The shared vaults this user accepted (or created): vault id → the seq
-   *  of its member list when they did. Kept here, in their own encrypted
-   *  vault, so the server can't accept an invitation for them. */
-  accepted?: Record<string, number>;
+   *  and hash of a verified member list. Legacy entries hold only the seq.
+   *  The personal vault protects these decisions from the server. */
+  accepted?: Record<string, number | { seq: number; hash: string }>;
 };
 
 /** An approved set of PCR values (PCR index → hex SHA-256 value). */

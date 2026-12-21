@@ -34,6 +34,8 @@ import {
   toBase64Url,
 } from "./passman_crypto_glue";
 
+export { record_hash as recordHash };
+
 export interface Member {
   username: string;
   /** Fingerprint (base64) of the identity this member was verified with. */
@@ -224,8 +226,7 @@ export function recordSignerFingerprint(
 }
 
 /** Checks the oldest record the server keeps of a vault whose earlier ones it
- *  dropped (throws if invalid). Like a first record, it's trusted on first
- *  sight. */
+ *  dropped (throws if invalid). Continuity or explicit acceptance is still required. */
 export function verifyAnchorRecord(
   wire: Uint8Array,
   authorBundle: Uint8Array,

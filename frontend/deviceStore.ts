@@ -38,6 +38,8 @@ export interface CachedSharedVault {
   /** The version last downloaded from or saved to the server. */
   synced: Uint8Array;
   sealedEpoch?: number;
+  /** Saving is blocked until the user reviews a gap in membership history. */
+  disconnected?: boolean;
   /** This device's unsaved changes: the epoch whose key encrypts them, and
    *  the encrypted contents. */
   pending: { epoch: number; blob: Uint8Array } | null;

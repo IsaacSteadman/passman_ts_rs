@@ -146,6 +146,15 @@ function resume(stored: StoredSession): void {
   session = stored;
   setServerOrigin(stored.server);
   vault = decodeVault(key(), fromBase64Url(stored.vault));
+  filterShared(stored);
+}
+
+function filterShared(stored: StoredSession): void {
+  stored.shared = stored.shared.filter(
+    (s) =>
+      s.acceptance != null &&
+      s.acceptance === JSON.stringify(vault?.sharing?.accepted?.[s.id]),
+  );
   sharedTables = new Map(
     stored.shared.map((s) => [s.id, openTables(s.tables)]),
   );
@@ -192,6 +201,7 @@ async function refresh(): Promise<void> {
       return;
     }
     vault = latest;
+    filterShared(current);
     current.vault = toBase64Url(download.blob);
     current.etag = download.etag;
     await saveSession(current);
@@ -236,7 +246,10 @@ async function refreshShared(current: StoredSession): Promise<void> {
   for (const info of infos) {
     // invitations aren't used until accepted (in the web app)
     if (sharing.accepted?.[info.id] == null) continue;
-    const cached = current.shared.find((s) => s.id === info.id);
+    const acceptance = JSON.stringify(sharing.accepted[info.id]);
+    const cached = current.shared.find(
+      (s) => s.id === info.id && s.acceptance === acceptance,
+    );
     if (cached && cached.etag === info.etag) {
       next.push(cached);
       continue;
@@ -254,6 +267,8 @@ async function refreshShared(current: StoredSession): Promise<void> {
       if (shared.pending) continue;
       next.push({
         id: info.id,
+        acceptance,
+        checkpoint: shared.checkpoint(),
         name: shared.data.name,
         etag: info.etag,
         tables: sealTables(shared.data.tables),
@@ -649,6 +664,15 @@ async function saveVault(change: (data: VaultRoot) => string): Promise<string> {
     if (current == null || vault == null) return "Locked.";
     const data = structuredClone(vault);
     const done = change(data);
+    const accepted = data.sharing?.accepted;
+    for (const shared of current.shared) {
+      if (
+        accepted &&
+        shared.checkpoint &&
+        shared.acceptance === JSON.stringify(accepted[shared.id])
+      )
+        accepted[shared.id] = shared.checkpoint;
+    }
     const { blob, saved } = sealVault(key(), data, vault);
     const url = serverUrl("/pass-table");
     url.searchParams.set("username", current.username);
@@ -682,6 +706,7 @@ async function saveVault(change: (data: VaultRoot) => string): Promise<string> {
         throw e;
       }
       vault = decoded;
+      filterShared(current);
       current.vault = toBase64Url(latest.blob);
       current.etag = latest.etag;
       continue;
@@ -697,6 +722,10 @@ async function saveVault(change: (data: VaultRoot) => string): Promise<string> {
       return `Couldn't save ${error.message}`;
     }
     vault = saved;
+    for (const shared of current.shared)
+      if (shared.checkpoint)
+        shared.acceptance = JSON.stringify(shared.checkpoint);
+    filterShared(current);
     current.vault = toBase64Url(blob);
     current.etag = response.headers.get("ETag");
     await saveSession(current);

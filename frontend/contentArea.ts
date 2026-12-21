@@ -89,6 +89,7 @@ export function initContentArea(
   contentDiv: HTMLDivElement,
   onLock: (lockedAccountId: string | null) => void,
   hasOtherUnsavedChanges: () => boolean,
+  checkpointAccepted: () => void,
 ): ContentAreaHandle {
   const dataDiv = contentDiv.querySelector(
     "div[name='data']",
@@ -361,6 +362,7 @@ export function initContentArea(
 
         statSpan.textContent = "Saving…";
         try {
+          checkpointAccepted();
           const { blob, saved } = sealVault(
             currentEncryptionKey,
             currentData,
@@ -1144,6 +1146,7 @@ export function initContentArea(
           return;
         }
         chgPassStatus.textContent = "Encrypting…";
+        checkpointAccepted();
         const { blob, saved } = sealVault(
           newEncryptionKey,
           currentData,
@@ -1522,8 +1525,10 @@ export function initContentArea(
     async setSharing(sharing: SharingData): Promise<boolean> {
       if (currentData == null) return false;
       currentData.sharing = structuredClone(sharing);
+      checkpointAccepted();
+      const expected = structuredClone(currentData.sharing);
       await saveVault();
-      return valuesEqual(baseData?.sharing, sharing);
+      return valuesEqual(baseData?.sharing, expected);
     },
 
     getBoot(): BootData | null {

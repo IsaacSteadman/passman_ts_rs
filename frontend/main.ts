@@ -134,6 +134,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       void lockScreen.refresh(lockedAccountId);
     },
     () => sharedVaultsHandle.hasUnsavedChanges(),
+    () => sharedVaultsHandle.checkpointAccepted(),
   );
 
   const passgenHandle = initPassgenPanel(

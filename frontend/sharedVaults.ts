@@ -40,7 +40,8 @@ import {
 } from "./verification";
 
 export interface SharedVaultsPanelHandle {
-  /** Loads the shared vaults (after unlocking). */
+  /** Advance checkpoints only for verified, accepted vaults. */
+  checkpointAccepted(): void;
   snapshots(): { name: string; vault: VaultRoot }[];
   destinations(): { id: string; name: string }[];
   share(id: string, selection: VaultRoot): Promise<void>;
@@ -468,10 +469,13 @@ export function initSharedVaultsPanel(
    *  used from now on); false if that couldn't be saved. */
   async function accept(vault: SharedVault): Promise<boolean> {
     const sharing = deps.getSharing();
-    if (sharing == null) return false;
+    if (sharing == null || !vault.verifiedInviter()) return false;
+    const previous = sharing.accepted?.[vault.id];
+    const seq = typeof previous === "number" ? previous : previous?.seq;
+    if (seq != null && seq > vault.latest.body.seq) return false;
     const saved = await deps.setSharing({
       ...sharing,
-      accepted: { ...sharing.accepted, [vault.id]: vault.latest.body.seq },
+      accepted: { ...sharing.accepted, [vault.id]: vault.checkpoint() },
     });
     vault.refreshPending();
     return saved;
@@ -528,7 +532,7 @@ export function initSharedVaultsPanel(
         return;
       }
       this.details.classList.toggle("pm-invitation", vault.pending);
-      if (vault.pending) {
+      if (vault.pending && !vault.disconnected) {
         this.renderInvitation();
         return;
       }
@@ -599,7 +603,11 @@ export function initSharedVaultsPanel(
       const inviter = vault.inviter();
       this.summaryName.textContent = vault.data.name;
       this.summaryMeta.textContent = `Invitation${inviter ? ` from ${inviter.username}` : ""}`;
-      this.statusLine.textContent = vault.status;
+      this.statusLine.textContent =
+        vault.status ||
+        (deps.getSharing()?.accepted?.[vault.id] != null
+          ? "⚠ Membership continuity could not be verified. Check the signer and members before accepting again."
+          : "");
       this.noticeDiv.replaceChildren();
       this.tablesDiv.replaceChildren();
       this.drawn = null;
@@ -609,9 +617,7 @@ export function initSharedVaultsPanel(
       this.settingsDiv.hidden = true;
       this.renderMembers();
 
-      const verified =
-        inviter != null &&
-        contacts()[inviter.username]?.fingerprint === inviter.fingerprint;
+      const verified = vault.verifiedInviter();
       const intro = el(
         "p",
         "pm-device-status pm-invitation-intro",
@@ -623,6 +629,11 @@ export function initSharedVaultsPanel(
       acceptButton.name = "accept-invitation";
       acceptButton.disabled = !verified;
       acceptButton.addEventListener("click", async () => {
+        if (
+          deps.getSharing()?.accepted?.[vault.id] != null &&
+          !window.confirm("Accept this vault again despite the break in membership history?")
+        )
+          return;
         acceptButton.disabled = true;
         if (await accept(vault)) {
           vault.persist();
@@ -1152,6 +1163,52 @@ export function initSharedVaultsPanel(
       const { vault } = this;
       this.actionsDiv.replaceChildren();
       if (vault.removed) return;
+      if (vault.disconnected) {
+        this.draft = null;
+        const review = button("Review missing history");
+        review.addEventListener("click", async () => {
+          if (!vault.info) return;
+          review.disabled = true;
+          try {
+            const candidate = await SharedVault.download(
+              client,
+              vault.info,
+              true,
+            );
+            const signer = candidate.inviter();
+            if (
+              !signer ||
+              candidate.latest.body.seq <= vault.latest.body.seq ||
+              candidate.synced.body.version < vault.synced.body.version
+            )
+              throw new Error("Invalid replacement history");
+            if (!candidate.verifiedInviter())
+              throw new Error(
+                `Verify ${signer.username}'s identity before accepting again.`,
+              );
+            const names = candidate.latest.body.members
+              .map((m) => m.username)
+              .join(", ");
+            if (
+              !window.confirm(
+                `History is missing. The server may have been tampered with. Accept "${candidate.data.name}" again based on a record signed by ${signer.username}? Members: ${names}. Your offline edits will be merged and shared with these members.`,
+              )
+            )
+              return;
+            if (!(await accept(candidate)))
+              throw new Error("Could not save acceptance");
+            vault.reconnect(candidate);
+            void vault.sync(vault.info);
+          } catch (e) {
+            vault.status = `⚠ Saving blocked. ${errorMessage(e)}`;
+            this.render();
+          } finally {
+            review.disabled = false;
+          }
+        });
+        this.actionsDiv.append(review);
+        return;
+      }
       const leave = button("Leave");
       leave.addEventListener("click", async () => {
         if (
@@ -1200,6 +1257,11 @@ export function initSharedVaultsPanel(
     );
   }
   return {
+    checkpointAccepted() {
+      const accepted = deps.getSharing()?.accepted;
+      if (!accepted) return;
+      for (const { vault } of active()) accepted[vault.id] = vault.checkpoint();
+    },
     snapshots: () =>
       active().map(({ vault }) => ({
         name: vault.data.name,

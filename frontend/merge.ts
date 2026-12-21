@@ -352,9 +352,20 @@ function mergeSharing(
   }
   // an acceptance is never taken back (leaving removes the vault instead):
   // keep the latest of each
-  const accepted: Record<string, number> = { ...remote?.accepted };
-  for (const [id, seq] of Object.entries(local?.accepted ?? {}))
-    accepted[id] = Math.max(accepted[id] ?? seq, seq);
+  const accepted: NonNullable<SharingData["accepted"]> = {
+    ...remote?.accepted,
+  };
+  for (const [id, entry] of Object.entries(local?.accepted ?? {})) {
+    const other = accepted[id];
+    // Never downgrade a hash checkpoint to a legacy sequence number.
+    if (
+      other == null ||
+      (typeof entry === "number"
+        ? typeof other === "number" && entry > other
+        : typeof other === "number" || entry.seq > other.seq)
+    )
+      accepted[id] = entry;
+  }
   const merged: SharingData = { identitySecret: secret.value, contacts };
   if (Object.keys(accepted).length > 0) merged.accepted = accepted;
   return merged;

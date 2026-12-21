@@ -212,6 +212,7 @@ async function finishUnlock(result: LoginResult | string): Promise<void> {
         const vault = SharedVault.fromCache(client, cached);
         // invitations aren't used until accepted
         if (vault.pending) continue;
+        if (sharing.accepted) sharing.accepted[vault.id] = vault.checkpoint();
         unverified.set(vault.id, vault.unverifiedManagers(sharing.contacts));
         logins.push(
           ...loginsIn(vault.data.tables, {
@@ -540,14 +541,15 @@ async function saveOwnVault(
     ownVault = structuredClone(data);
   };
   if (result.pending != null) {
-    const data = structuredClone(result.pending);
+    const data = structuredClone(ownVault ?? result.pending);
     change(data);
     await keepOnDevice(data);
     return { ok: true, onDevice: true };
   }
   for (let attempt = 0; attempt < 3; attempt++) {
     const base = result.synced.data;
-    const changed = structuredClone(base);
+    // The unlocked copy includes checkpoints from verified cached vaults.
+    const changed = structuredClone(ownVault ?? base);
     change(changed);
     const { blob, saved: data } = sealVault(key, changed, base);
     const url = serverUrl("/pass-table");
@@ -589,6 +591,7 @@ async function saveOwnVault(
           return { ok: false, message: `Not saved: ${e.message}.` };
         throw e;
       }
+      ownVault = structuredClone(latestData);
       result.synced = {
         data: latestData,
         blob: latest.blob,
