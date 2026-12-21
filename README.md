@@ -7,7 +7,7 @@ For deployment and recovery, see [signed releases and the verified web client](d
 ## Building
 
 This project builds against a patched tokio (adds `RwLock::upgrade`, see
-`patches/tokio-1.48.0.patch`). Before running any `cargo` command on a fresh
+`patches/tokio-1.55.0.patch`). Before running any `cargo` command on a fresh
 checkout, and after the patch changes, run:
 
 ```sh

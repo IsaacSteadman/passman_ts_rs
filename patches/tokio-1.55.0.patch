@@ -1,5 +1,5 @@
 diff --git a/src/sync/batch_semaphore.rs b/src/sync/batch_semaphore.rs
-index b89a5a9..4ff9eb7 100644
+index 9c18e49..52e40dd 100644
 --- a/src/sync/batch_semaphore.rs
 +++ b/src/sync/batch_semaphore.rs
 @@ -15,6 +15,13 @@
@@ -16,15 +16,15 @@ index b89a5a9..4ff9eb7 100644
  use crate::loom::cell::UnsafeCell;
  use crate::loom::sync::atomic::AtomicUsize;
  use crate::loom::sync::{Mutex, MutexGuard};
-@@ -73,6 +80,7 @@ pub(crate) struct Acquire<'a> {
-     semaphore: &'a Semaphore,
-     num_permits: usize,
+@@ -80,6 +87,7 @@ pub(crate) struct Acquire<'a> {
+     /// links it into the wait queue, and it is only cleared once the future
+     /// completes and the permits are handed to the caller.
      queued: bool,
 +    priority: bool,
  }
  
  /// An entry in the wait queue.
-@@ -83,6 +91,12 @@ struct Waiter {
+@@ -90,6 +98,12 @@ struct Waiter {
      /// the waiter, or a flag indicating that the waiter is not yet queued.
      state: AtomicUsize,
  
@@ -37,7 +37,7 @@ index b89a5a9..4ff9eb7 100644
      /// The waker to notify the task awaiting permits.
      ///
      /// # Safety
-@@ -298,6 +312,18 @@ impl Semaphore {
+@@ -326,6 +340,18 @@ impl Semaphore {
          Acquire::new(self, num_permits)
      }
  
@@ -56,7 +56,7 @@ index b89a5a9..4ff9eb7 100644
      /// Release `rem` permits to the semaphore's wait list, starting from the
      /// end of the queue.
      ///
-@@ -520,6 +546,85 @@ impl Semaphore {
+@@ -583,6 +609,75 @@ impl Semaphore {
  
          Poll::Pending
      }
@@ -68,7 +68,8 @@ index b89a5a9..4ff9eb7 100644
 +        &self,
 +        cx: &mut Context<'_>,
 +        num_permits: usize,
-+        node: Pin<&mut Waiter>,
++        mut node: Pin<&mut Waiter>,
++        queued: &mut bool,
 +    ) -> Poll<Result<(), AcquireError>> {
 +        // Unlike `poll_acquire`, always lock the wait list: taking permits
 +        // away from another waiter must not race with permits being assigned
@@ -88,61 +89,50 @@ index b89a5a9..4ff9eb7 100644
 +            None => 0,
 +        };
 +
-+        // Then take what is still needed from the semaphore.
-+        let mut curr = self.permits.load(Acquire);
-+        loop {
-+            if curr & Self::CLOSED == Self::CLOSED {
-+                return Poll::Ready(Err(AcquireError::closed()));
-+            }
-+            let take = cmp::min(
-+                curr >> Self::PERMIT_SHIFT,
-+                num_permits.saturating_sub(acquired),
-+            );
-+            let next = curr - (take << Self::PERMIT_SHIFT);
-+            match self.permits.compare_exchange(curr, next, AcqRel, Acquire) {
-+                Ok(_) => {
-+                    acquired += take;
-+                    break;
-+                }
-+                Err(actual) => curr = actual,
-+            }
++        // close() sets both closed flags under this lock, so it cannot
++        // race with taking permits from the front waiter or the semaphore.
++        let taken = self.forget_permits(num_permits.saturating_sub(acquired));
++        acquired += taken;
++
++        // Drop must return even a full assignment if the coop check yields.
++        *queued = true;
++        let (complete, _assigned) = node.assign_permits(&mut acquired);
++        if complete {
++            // Return any surplus to the previous front before tracing can panic.
++            self.add_permits_locked(acquired, waiters);
++        } else {
++            assert_eq!(acquired, 0);
++            node.waker.with_mut(|waker| {
++                // Safety: the wait list is locked, so we may modify the waker.
++                unsafe { *waker = Some(cx.waker().clone()) };
++            });
++
++            // Safety: the node is pinned until Drop unlinks it.
++            let ptr = NonNull::from(unsafe { node.as_mut().get_unchecked_mut() });
++            waiters.queue.push_back(ptr);
 +        }
 +
 +        #[cfg(all(tokio_unstable, feature = "tracing"))]
 +        self.resource_span.in_scope(|| {
 +            tracing::trace!(
 +                target: "runtime::resource::state_update",
-+                permits = acquired,
++                permits = taken,
 +                permits.op = "sub",
 +            )
 +        });
++        #[cfg(all(tokio_unstable, feature = "tracing"))]
++        node.trace_assigned(_assigned);
 +
-+        if node.assign_permits(&mut acquired) {
-+            // Any surplus taken from the previous front waiter goes back to it.
-+            self.add_permits_locked(acquired, waiters);
-+            return Poll::Ready(Ok(()));
++        if complete {
++            Poll::Ready(Ok(()))
++        } else {
++            Poll::Pending
 +        }
-+        assert_eq!(acquired, 0);
-+
-+        node.waker.with_mut(|waker| {
-+            // Safety: the wait list is locked, so we may modify the waker.
-+            let waker = unsafe { &mut *waker };
-+            *waker = Some(cx.waker().clone());
-+        });
-+
-+        let node = unsafe {
-+            let node = Pin::into_inner_unchecked(node) as *mut _;
-+            NonNull::new_unchecked(node)
-+        };
-+        // Waiters are served from the back of the queue.
-+        waiters.queue.push_back(node);
-+
-+        Poll::Pending
 +    }
  }
  
  impl fmt::Debug for Semaphore {
-@@ -538,6 +643,7 @@ impl Waiter {
+@@ -601,6 +696,7 @@ impl Waiter {
          Waiter {
              waker: UnsafeCell::new(None),
              state: AtomicUsize::new(num_permits),
@@ -150,30 +140,24 @@ index b89a5a9..4ff9eb7 100644
              pointers: linked_list::Pointers::new(),
              #[cfg(all(tokio_unstable, feature = "tracing"))]
              ctx,
-@@ -585,7 +691,7 @@ impl Future for Acquire<'_> {
+@@ -654,9 +750,14 @@ impl Future for Acquire<'_> {
          #[cfg(all(tokio_unstable, feature = "tracing"))]
          let _async_op_poll_span = self.node.ctx.async_op_poll_span.clone().entered();
  
 -        let (node, semaphore, needed, queued) = self.project();
 +        let (node, semaphore, needed, queued, priority) = self.project();
  
-         // First, ensure the current task has enough budget to proceed.
-         #[cfg(all(tokio_unstable, feature = "tracing"))]
-@@ -597,7 +703,12 @@ impl Future for Acquire<'_> {
-         #[cfg(not(all(tokio_unstable, feature = "tracing")))]
-         let coop = ready!(crate::task::coop::poll_proceed(cx));
- 
--        let result = match semaphore.poll_acquire(cx, needed, node, *queued) {
+-        let result = match semaphore.poll_acquire(cx, needed, node, queued) {
 +        let poll = if priority && !*queued {
-+            semaphore.poll_acquire_priority(cx, needed, node)
++            semaphore.poll_acquire_priority(cx, needed, node, queued)
 +        } else {
-+            semaphore.poll_acquire(cx, needed, node, *queued)
++            semaphore.poll_acquire(cx, needed, node, queued)
 +        };
 +        let result = match poll {
-             Poll::Pending => {
-                 *queued = true;
-                 Poll::Pending
-@@ -626,6 +737,7 @@ impl<'a> Acquire<'a> {
+             Poll::Pending => Poll::Pending,
+             Poll::Ready(r) => {
+                 r?;
+@@ -704,6 +805,7 @@ impl<'a> Acquire<'a> {
              semaphore,
              num_permits,
              queued: false,
@@ -181,7 +165,7 @@ index b89a5a9..4ff9eb7 100644
          };
  
          #[cfg(all(tokio_unstable, feature = "tracing"))]
-@@ -659,11 +771,12 @@ impl<'a> Acquire<'a> {
+@@ -737,11 +839,12 @@ impl<'a> Acquire<'a> {
                  semaphore,
                  num_permits,
                  queued: false,
@@ -195,7 +179,7 @@ index b89a5a9..4ff9eb7 100644
          fn is_unpin<T: Unpin>() {}
          unsafe {
              // Safety: all fields other than `node` are `Unpin`
-@@ -671,6 +784,7 @@ impl<'a> Acquire<'a> {
+@@ -749,6 +852,7 @@ impl<'a> Acquire<'a> {
              is_unpin::<&Semaphore>();
              is_unpin::<&mut bool>();
              is_unpin::<usize>();
@@ -203,7 +187,7 @@ index b89a5a9..4ff9eb7 100644
  
              let this = self.get_unchecked_mut();
              (
-@@ -678,6 +792,7 @@ impl<'a> Acquire<'a> {
+@@ -756,6 +860,7 @@ impl<'a> Acquire<'a> {
                  this.semaphore,
                  this.num_permits,
                  &mut this.queued,
@@ -212,7 +196,7 @@ index b89a5a9..4ff9eb7 100644
          }
      }
 diff --git a/src/sync/rwlock.rs b/src/sync/rwlock.rs
-index c8a35db..ec30680 100644
+index 7e3f3ec..458c177 100644
 --- a/src/sync/rwlock.rs
 +++ b/src/sync/rwlock.rs
 @@ -1,3 +1,4 @@
@@ -228,7 +212,7 @@ index c8a35db..ec30680 100644
  use std::sync::Arc;
  
  pub(crate) mod owned_read_guard;
-@@ -92,6 +94,9 @@ pub struct RwLock<T: ?Sized> {
+@@ -91,6 +93,9 @@ pub struct RwLock<T: ?Sized> {
      // maximum number of concurrent readers
      mr: u32,
  
@@ -238,7 +222,7 @@ index c8a35db..ec30680 100644
      //semaphore to coordinate read and write access to T
      s: Semaphore,
  
-@@ -190,6 +195,16 @@ where
+@@ -189,6 +194,16 @@ where
  {
  }
  
@@ -255,7 +239,7 @@ index c8a35db..ec30680 100644
  impl<T: ?Sized> RwLock<T> {
      /// Creates a new instance of an `RwLock<T>` which is unlocked.
      ///
-@@ -246,6 +261,7 @@ impl<T: ?Sized> RwLock<T> {
+@@ -245,6 +260,7 @@ impl<T: ?Sized> RwLock<T> {
  
          RwLock {
              mr: MAX_READS,
@@ -279,7 +263,7 @@ index c8a35db..ec30680 100644
              c: UnsafeCell::new(value),
              s: Semaphore::const_new(MAX_READS as usize),
              #[cfg(all(tokio_unstable, feature = "tracing"))]
-@@ -376,6 +394,7 @@ impl<T: ?Sized> RwLock<T> {
+@@ -381,6 +399,7 @@ impl<T: ?Sized> RwLock<T> {
  
          RwLock {
              mr: max_reads,
@@ -287,7 +271,7 @@ index c8a35db..ec30680 100644
              c: UnsafeCell::new(value),
              s: Semaphore::const_new(max_reads as usize),
              #[cfg(all(tokio_unstable, feature = "tracing"))]
-@@ -952,6 +971,106 @@ impl<T: ?Sized> RwLock<T> {
+@@ -1034,6 +1053,106 @@ impl<T: ?Sized> RwLock<T> {
          guard
      }
  
@@ -394,6 +378,35 @@ index c8a35db..ec30680 100644
      /// Attempts to acquire this `RwLock` with exclusive write access.
      ///
      /// If the access couldn't be acquired immediately, returns [`TryLockError`].
+@@ -1203,3 +1322,28 @@ where
+         d.finish()
+     }
+ }
++
++#[cfg(all(not(loom), feature = "rt"))]
++#[test]
++fn cancel_upgrade_after_coop_yield() {
++    use crate::task::coop;
++    use tokio_test::{assert_pending, assert_ready, task::spawn};
++
++    let lock = RwLock::with_max_readers((), 3);
++    let guard = lock.try_read().unwrap();
++    coop::budget(|| {
++        while coop::has_budget_remaining() {
++            drop(assert_ready!(spawn(lock.read()).poll()));
++        }
++        let mut upgrade = spawn(lock.upgrade(guard));
++        assert_pending!(upgrade.poll());
++        assert_eq!(lock.s.available_permits(), 0);
++        drop(upgrade);
++    });
++
++    assert_eq!(lock.s.available_permits(), 3);
++    drop(lock.try_write().unwrap());
++    let guard = lock.try_read().unwrap();
++    drop(assert_ready!(spawn(lock.upgrade(guard)).poll()).unwrap());
++    assert_eq!(lock.s.available_permits(), 3);
++}
 diff --git a/src/sync/rwlock/owned_read_guard.rs b/src/sync/rwlock/owned_read_guard.rs
 index 019f610..cb83d0e 100644
 --- a/src/sync/rwlock/owned_read_guard.rs
@@ -521,10 +534,10 @@ index a3a5ba8..17fb336 100644
          // SAFETY: This duplicates the values in every field of the guard, then
          // forgets the originals, so in the end no value is duplicated.
 diff --git a/src/sync/tests/loom_rwlock.rs b/src/sync/tests/loom_rwlock.rs
-index 4b5cc7e..2ee6370 100644
+index 4b5cc7e..c706d51 100644
 --- a/src/sync/tests/loom_rwlock.rs
 +++ b/src/sync/tests/loom_rwlock.rs
-@@ -103,3 +103,105 @@ fn downgrade() {
+@@ -103,3 +103,131 @@ fn downgrade() {
          assert_eq!(*block_on(lock.read()), 2);
      });
  }
@@ -630,11 +643,66 @@ index 4b5cc7e..2ee6370 100644
 +        assert_eq!(2, *block_on(rwlock.read()));
 +    });
 +}
++
++#[test]
++fn cancel_upgrade_with_reader_and_writer() {
++    loom::model(|| {
++        let lock = Arc::new(RwLock::with_max_readers(0, 3));
++        let guard = lock.try_read().unwrap();
++        let other = lock.try_read().unwrap();
++        let writer = lock.clone();
++        let t = thread::spawn(move || {
++            *block_on(writer.write()) += 1;
++        });
++
++        let mut upgrade = tokio_test::task::spawn(lock.upgrade(guard));
++        assert!(upgrade.poll().is_pending());
++        let reader = lock.clone();
++        let r = thread::spawn(move || {
++            assert!(*block_on(reader.read()) <= 1);
++        });
++        drop(other);
++        drop(upgrade);
++
++        t.join().unwrap();
++        r.join().unwrap();
++        assert_eq!(*lock.try_write().unwrap(), 1);
++    });
++}
+diff --git a/src/sync/tests/semaphore_batch.rs b/src/sync/tests/semaphore_batch.rs
+index 1e711d4..4320ddc 100644
+--- a/src/sync/tests/semaphore_batch.rs
++++ b/src/sync/tests/semaphore_batch.rs
+@@ -329,3 +329,24 @@ fn update_permits_many_times() {
+     assert_eq!(s.forget_permits(3), 3);
+     assert_eq!(s.available_permits(), 0);
+ }
++
++#[test]
++fn priority_surplus_and_close() {
++    let s = Semaphore::new(4);
++    let mut first = task::spawn(s.acquire(5));
++    assert_pending!(first.poll());
++    assert_ready_ok!(task::spawn(s.acquire_priority(1)).poll());
++    assert_eq!(s.available_permits(), 0);
++
++    let mut priority = task::spawn(s.acquire_priority(4));
++    assert_pending!(priority.poll());
++    s.close();
++    assert_ready_err!(priority.poll());
++    drop(priority);
++    assert_eq!(s.available_permits(), 3);
++    assert_ready_err!(task::spawn(s.acquire_priority(1)).poll());
++    assert_eq!(s.available_permits(), 3);
++    drop(first);
++    s.release(1);
++    assert_eq!(s.available_permits(), 4);
++}
 diff --git a/src/util/linked_list.rs b/src/util/linked_list.rs
-index 3650f87..59fcb08 100644
+index 55aba4e..bb20a9c 100644
 --- a/src/util/linked_list.rs
 +++ b/src/util/linked_list.rs
-@@ -137,6 +137,28 @@ impl<L: Link> LinkedList<L, L::Target> {
+@@ -137,6 +137,28 @@ impl<L: Link> LinkedList<L> {
          }
      }
  
@@ -663,7 +731,7 @@ index 3650f87..59fcb08 100644
      /// Removes the first element from a list and returns it, or None if it is
      /// empty.
      pub(crate) fn pop_front(&mut self) -> Option<L::Handle> {
-@@ -588,6 +610,28 @@ pub(crate) mod tests {
+@@ -581,6 +603,28 @@ pub(crate) mod tests {
          assert!(list.pop_back().is_none());
      }
  
@@ -673,7 +741,7 @@ index 3650f87..59fcb08 100644
 +        let b = entry(7);
 +        let c = entry(31);
 +
-+        let mut list = LinkedList::<&Entry, <&Entry as Link>::Target>::new();
++        let mut list = LinkedList::<&Entry>::new();
 +
 +        list.push_back(a.as_ref());
 +        assert_ptr_eq!(a, list.head);
@@ -693,7 +761,7 @@ index 3650f87..59fcb08 100644
      fn remove_by_address() {
          let a = entry(5);
 diff --git a/tests/sync_rwlock.rs b/tests/sync_rwlock.rs
-index 5a58b49..5c6e590 100644
+index 99ada0f..69f2c3d 100644
 --- a/tests/sync_rwlock.rs
 +++ b/tests/sync_rwlock.rs
 @@ -13,7 +13,9 @@ use std::task::Poll;
@@ -707,7 +775,7 @@ index 5a58b49..5c6e590 100644
  use tokio_test::task::spawn;
  use tokio_test::{assert_pending, assert_ready};
  
-@@ -330,3 +332,172 @@ async fn try_downgrade_map() {
+@@ -386,3 +388,172 @@ async fn try_downgrade_map() {
      // Ensure they're equal, as we return the original value
      assert_eq!(&*read_guard1 as *const _, &*read_guard2 as *const _);
  }

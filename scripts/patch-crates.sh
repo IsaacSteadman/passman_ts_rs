@@ -9,7 +9,7 @@ out_dir="$root/.patched-crates"
 
 # name version sha256-of-published-.crate (same as Cargo.lock's checksum before patching)
 crates=(
-  "tokio 1.48.0 ff360e02eab121e0bc37a2d3b4d4dc622e6eda3a8e5253d5435ecf5bd4c68408"
+  "tokio 1.55.0 ecb21a858e7bdbe77dd1bc4a733743458aa1264d26f127ee7de297c57de2af1e"
 )
 
 for entry in "${crates[@]}"; do
