@@ -31,11 +31,15 @@ export async function initWasm(): Promise<void> {
 }
 
 /** Derives a SALT_LEN-byte key from a password string and a SALT_LEN-byte salt. */
-export function deriveKey(password: string, salt: Uint8Array): Uint8Array {
+export function deriveKey(
+  password: string,
+  salt: Uint8Array,
+  suite: number,
+): Uint8Array {
   if (salt.byteLength !== SALT_LEN) {
     throw new Error(`salt must be ${SALT_LEN} bytes, got ${salt.byteLength}`);
   }
-  return derive_key(password, salt);
+  return derive_key(password, salt, suite);
 }
 
 /** An account's auth and encryption keys, from one Argon2id of the password

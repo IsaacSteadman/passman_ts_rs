@@ -35,7 +35,9 @@ fn load(data: &Path, env: &str) -> Result<Option<(Config, [u8; 32])>> {
     let wire = fs::read(vault.join("current"))?;
     let version: VersionBody = serde_json::from_slice(decode_frames(&wire, 4)?[0])?;
     let bundle = |r: &RecordBody, user: &str| -> Result<Vec<u8>> {
-        let member = r.member(user).context("unknown archive configuration author")?;
+        let member = r
+            .member(user)
+            .context("unknown archive configuration author")?;
         let file = sharing::fingerprint_hex(&member.fingerprint).context("bad fingerprint")?;
         Ok(fs::read(shared.join("identities/bundles").join(file))?)
     };
@@ -132,7 +134,12 @@ pub fn recover(args: &[String]) -> Result<()> {
         }
         _ => anyhow::bail!("unknown backup mode"),
     };
+    let suite = wrapper["kdf"]
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .context("Invalid KDF or newer version of Passman")?;
     let plain = archive::unlock(
+        suite,
         &password,
         &STANDARD.decode(wrapper["salt"].as_str().context("missing salt")?)?,
         &STANDARD.decode(wrapper["data"].as_str().context("missing data")?)?,
@@ -143,6 +150,10 @@ pub fn recover(args: &[String]) -> Result<()> {
             && snapshot["version"] == 1
             && snapshot["mode"] == wrapper["mode"],
         "bad snapshot"
+    );
+    ensure!(
+        snapshot["kdf"] == wrapper["kdf"],
+        "Invalid backup: mismatched KDF"
     );
     let mut file = fs::File::open(&args[1])?;
     let len = file.metadata()?.len();

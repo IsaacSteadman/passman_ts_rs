@@ -155,23 +155,13 @@ pub fn open_into(
 }
 
 /// Unlock a browser-generated personal recovery copy using its existing KDF.
-pub fn unlock(password: &str, salt: &[u8], data: &[u8]) -> Result<Vec<u8>> {
+pub fn unlock(suite: u32, password: &str, salt: &[u8], data: &[u8]) -> Result<Vec<u8>> {
     use chacha20poly1305::{
         XNonce,
         aead::{Aead, KeyInit},
     };
-    let mut key = zeroize::Zeroizing::new([0; crate::HASH_SIZE]);
-    ensure!(
-        salt.len() == key.len() && data.len() >= 40,
-        "invalid recovery copy"
-    );
-    crate::derive_into(
-        &crate::Argon2Params::new()?.make(),
-        password,
-        salt,
-        &mut key[..],
-    )
-    .map_err(|_| anyhow::anyhow!("password derivation failed"))?;
+    let key = crate::file_key(password, salt, suite)?;
+    ensure!(data.len() >= 40, "invalid recovery copy");
     XChaCha20Poly1305::new((&key[..32]).into())
         .decrypt(XNonce::from_slice(&data[..24]), &data[24..])
         .map_err(|_| anyhow::anyhow!("incorrect credentials or damaged recovery copy"))
@@ -188,7 +178,7 @@ mod tests {
             aead::{Aead, KeyInit},
         };
         let salt = [7; crate::HASH_SIZE];
-        let key = crate::derive_key("recovery password", &salt).unwrap();
+        let key = crate::derive_key("recovery password", &salt, 1.0).unwrap();
         let nonce = [9; 24];
         let mut data = nonce.to_vec();
         data.extend(
@@ -197,10 +187,10 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(
-            unlock("recovery password", &salt, &data).unwrap(),
+            unlock(1, "recovery password", &salt, &data).unwrap(),
             b"recovery copy"
         );
-        assert!(unlock("wrong password", &salt, &data).is_err());
+        assert!(unlock(1, "wrong password", &salt, &data).is_err());
     }
 
     #[test]

@@ -157,28 +157,47 @@ pub(crate) fn derive_into(
     argon.hash_password_into_with_memory(password.as_bytes(), salt, output, &mut blocks[..])
 }
 
-/// the provided `salt` (must be exactly `hash_size()` = 64 bytes).
-///
-/// Returns the raw key bytes as a `Uint8Array`.  Throws a JS `Error` if the
-/// salt length is wrong or the Argon2 operation fails.
-///
-/// Because Argon2 is CPU-intensive, consider calling this from a Web Worker to
-/// avoid blocking the main thread.
-#[wasm_bindgen]
-pub fn derive_key(password: &str, salt: &[u8]) -> Result<Vec<u8>, JsError> {
-    if salt.len() != HASH_SIZE {
-        return Err(JsError::new(&format!(
-            "salt must be exactly {HASH_SIZE} bytes, got {}",
-            salt.len()
-        )));
+/// The file salt is random. It never selects parameters or shares an
+/// Argon2 domain with a username, even if a file supplies an account salt.
+pub fn file_key(
+    password: &str,
+    salt: &[u8],
+    suite: u32,
+) -> anyhow::Result<Zeroizing<[u8; HASH_SIZE]>> {
+    anyhow::ensure!(
+        supported_kdf(suite),
+        "Made by a newer version of Passman. Update Passman."
+    );
+    anyhow::ensure!(salt.len() == HASH_SIZE, "Invalid salt");
+    let context = Sha512::new()
+        .chain_update(b"passman file salt\0")
+        .chain_update(suite.to_le_bytes())
+        .chain_update(salt)
+        .finalize();
+    let mut output = Zeroizing::new([0; HASH_SIZE]);
+    derive_into(
+        &Argon2Params::new()?.make(),
+        password,
+        &context,
+        &mut output[..],
+    )
+    .map_err(|e| anyhow::anyhow!("Argon2 failed: {e:?}"))?;
+    Ok(output)
+}
+
+// wasm-bindgen coerces u32 arguments modulo 2^32. Reject aliases before casting.
+fn suite_number(suite: f64) -> Result<u32, JsError> {
+    if suite != f64::from(suite as u32) {
+        return Err(JsError::new("Invalid KDF"));
     }
-    let salt_arr: &[u8; HASH_SIZE] = salt.try_into().unwrap();
-    let params = Argon2Params::new().map_err(|e| JsError::new(&e.to_string()))?;
-    let argon2 = params.make();
-    let mut output = Zeroizing::new([0u8; HASH_SIZE]);
-    derive_into(&argon2, password, salt_arr, &mut output[..])
-        .map_err(|e| JsError::new(&format!("{e:?}")))?;
-    Ok(output.to_vec())
+    Ok(suite as u32)
+}
+
+#[wasm_bindgen]
+pub fn derive_key(password: &str, salt: &[u8], suite: f64) -> Result<Vec<u8>, JsError> {
+    Ok(file_key(password, salt, suite_number(suite)?)
+        .map_err(js_err)?
+        .to_vec())
 }
 
 // ── Account keys ────────────────────────────────────────────────────────────
@@ -285,10 +304,7 @@ pub fn auth_key_hash(auth_key: &[u8]) -> [u8; HASH_SIZE] {
 /// The auth key followed by the encryption key ([`HASH_SIZE`] bytes each).
 #[wasm_bindgen]
 pub fn account_keys(username: &str, password: &str, suite: f64) -> Result<Vec<u8>, JsError> {
-    if suite != f64::from(suite as u32) {
-        return Err(JsError::new("Invalid KDF"));
-    }
-    let keys = derive_account_keys(username, password, suite as u32).map_err(js_err)?;
+    let keys = derive_account_keys(username, password, suite_number(suite)?).map_err(js_err)?;
     let mut out = Vec::with_capacity(2 * HASH_SIZE);
     out.extend_from_slice(&keys.auth_key);
     out.extend_from_slice(&keys.encryption_key);

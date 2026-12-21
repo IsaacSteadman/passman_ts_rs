@@ -1,3 +1,4 @@
+import { chooseSuite, newestSuite } from "./kdf";
 import { Failure, type FailureKind } from "./failure";
 import { checkVault, forWrite } from "./vaultFormat";
 import { boot_check_policy, boot_signing_public } from "passman_crypto";
@@ -44,6 +45,7 @@ interface ExportDocument {
 /** Version 1: the key is Argon2id (the app's parameters) of the password
  *  with `salt`; `data` is an XChaCha20-Poly1305 blob of a snapshot. */
 interface BackupFile {
+  kdf: number;
   format: typeof BACKUP_FORMAT;
   version: 1;
   mode: BackupMode;
@@ -145,6 +147,7 @@ function checkSnapshot(v: VaultRoot): void {
 export type BackupMode = "password" | "account";
 
 function backupKey(
+  kdf: number,
   mode: BackupMode,
   password: string,
   salt: Uint8Array,
@@ -157,6 +160,7 @@ function backupKey(
       ? JSON.stringify(["passman-backup-account-v1", username, password])
       : password,
     salt,
+    chooseSuite({ reported: kdf }),
   );
 }
 
@@ -167,7 +171,7 @@ export function encryptBackup(
   username?: string,
 ): string {
   const salt = crypto.getRandomValues(new Uint8Array(SALT_LEN));
-  const key = backupKey(mode, password, salt, username);
+  const key = backupKey(newestSuite, mode, password, salt, username);
   try {
     return sealSnapshot(
       {
@@ -178,6 +182,7 @@ export function encryptBackup(
       mode,
       salt,
       key,
+      newestSuite,
     );
   } finally {
     key.fill(0);
@@ -189,6 +194,7 @@ export function sealSnapshot(
   mode: BackupMode,
   salt: Uint8Array,
   key: Uint8Array,
+  kdf: number,
 ): string {
   checkSnapshot(snapshot.vault);
   snapshot.shared?.forEach((s) => checkSnapshot(s.vault));
@@ -198,8 +204,9 @@ export function sealSnapshot(
       JSON.stringify({
         format: "passman-snapshot",
         version: 1,
-        mode,
         ...snapshot,
+        mode,
+        kdf,
         vault: forWrite(snapshot.vault),
         shared: snapshot.shared?.map((item) => ({
           ...item,
@@ -213,6 +220,7 @@ export function sealSnapshot(
     format: BACKUP_FORMAT,
     version: 1,
     mode,
+    kdf,
     salt: toBase64(salt),
     data: toBase64(data),
   };
@@ -236,6 +244,7 @@ export type ImportSource =
   | { kind: "tables"; tables: PassTableData[]; warnings: string[] }
   | {
       kind: "backup";
+      kdf: number;
       mode: BackupMode;
       unlock(
         password: string,
@@ -268,6 +277,17 @@ function fromJson(parsed: unknown): ImportSource {
       throw new ImportError("Update Passman to open this backup.", "update");
     if (typeof parsed.salt !== "string" || typeof parsed.data !== "string")
       throw new ImportError("This backup is damaged.");
+    let kdf: number;
+    try {
+      kdf = chooseSuite({ reported: parsed.kdf });
+    } catch (e) {
+      if (e instanceof Failure && e.kind === "update")
+        throw new ImportError(
+          "This backup was made by a newer version of Passman. Update Passman to open it.",
+          "update",
+        );
+      throw new ImportError("Invalid backup key protection.", "invalid");
+    }
     const mode = parsed.mode;
     if (mode !== "password" && mode !== "account")
       throw new ImportError(
@@ -280,9 +300,10 @@ function fromJson(parsed: unknown): ImportSource {
       throw new ImportError("This backup is damaged.");
     return {
       kind: "backup",
+      kdf,
       mode,
       unlock(password, username, retain) {
-        const key = backupKey(mode, password, salt, username);
+        const key = backupKey(kdf, mode, password, salt, username);
         try {
           let plaintext: Uint8Array;
           try {
@@ -309,6 +330,11 @@ function fromJson(parsed: unknown): ImportSource {
             throw new ImportError(
               "Update Passman to open this backup format.",
               "update",
+            );
+          if (doc.kdf !== kdf)
+            throw new ImportError(
+              "Invalid backup: mismatched key protection.",
+              "invalid",
             );
           const snapshot = doc as Snapshot;
           checkSnapshot(snapshot.vault);

@@ -305,7 +305,7 @@ export function initOfflineBackup() {
   function unlock() {
     if (!source) return;
     try {
-      const mode = source.mode;
+      const { mode, kdf } = source;
       let salt: Uint8Array;
       const snapshot = source.unlock(password.value, user.value, (key, s) => {
         secret?.fill(0);
@@ -315,7 +315,7 @@ export function initOfflineBackup() {
       const displayEditor = () => {
         if (snapshot.origin === "online-backup") snapshot.origin = "detached";
         const key = secret!;
-        sealDraft = () => sealSnapshot(snapshot, mode, salt, key);
+        sealDraft = () => sealSnapshot(snapshot, mode, salt, key, kdf);
         const editor = localEditor(snapshot, sealDraft, device, changed);
         view.replaceChildren(editor);
         status.textContent =
