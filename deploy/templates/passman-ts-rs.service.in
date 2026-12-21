@@ -27,6 +27,7 @@ StateDirectoryMode=0700
 WorkingDirectory=@@STATE_DIR@@
 Restart=on-failure
 RestartSec=2s
+LimitCORE=0
 LimitNOFILE=8192
 MemoryMax=1G
 

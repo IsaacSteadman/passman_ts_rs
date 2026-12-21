@@ -89,6 +89,14 @@ async fn app_state(
 
 #[actix_web::main]
 async fn main() -> anyhow::Result<()> {
+    // SAFETY: PR_SET_DUMPABLE takes a scalar flag and no pointers.
+    #[cfg(target_os = "linux")]
+    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0usize, 0usize, 0usize, 0usize) } == -1 {
+        eprintln!(
+            "Could not disable process dumps: {}",
+            std::io::Error::last_os_error()
+        );
+    }
     if std::env::args().nth(1).as_deref() == Some("--recover") {
         return archive_cli::recover(&std::env::args().skip(2).collect::<Vec<_>>());
     }
