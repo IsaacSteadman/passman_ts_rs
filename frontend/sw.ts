@@ -1,3 +1,5 @@
+import { clientHeader } from "./clientVersion";
+import { messages } from "./failure";
 // Service worker: keeps a copy of the app so it starts offline, and shows
 // push notifications (boot key release requests). The vault is never handled
 // here; API requests go straight to the network, and the vault cached for
@@ -187,17 +189,27 @@ self.addEventListener("notificationclick", (event) => {
       (async () => {
         const response = await fetch("/boot/v1/deny-token", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            ...clientHeader("web"),
+            "Content-Type": "application/json",
+          },
           body: JSON.stringify({ token: data.denyToken }),
         }).catch(() => null);
+        if (response?.status === 426)
+          await self.registration.update().catch(() => undefined);
         await self.registration.showNotification(
-          response?.ok
-            ? `Boot of ${data.machineId} denied`
-            : `Couldn't deny the boot of ${data.machineId}`,
+          response?.status === 426
+            ? messages.update
+            : response?.ok
+              ? `Boot of ${data.machineId} denied`
+              : `Couldn't deny the boot of ${data.machineId}`,
           {
-            body: response?.ok
-              ? "The machine won't get its disk keys for this boot."
-              : "It may have been answered already. Open Passman to check.",
+            body:
+              response?.status === 426
+                ? messages.update
+                : response?.ok
+                  ? "The machine won't get its disk keys for this boot."
+                  : "It may have been answered already. Open Passman to check.",
             tag: `boot-${data.nonce}`,
           },
         );

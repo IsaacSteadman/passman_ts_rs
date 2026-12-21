@@ -20,6 +20,9 @@ fn default_push_hosts() -> Vec<String> {
 #[serde(rename_all = "PascalCase")]
 #[cfg_attr(feature = "tsbindings", ts(export))]
 pub struct ServerConfig {
+    #[serde(default)]
+    #[cfg_attr(feature = "tsbindings", ts(skip))]
+    pub minimum_client_versions: MinimumVersions,
     #[serde(default = "default_port")]
     pub port: u16,
     #[serde(default)]
@@ -65,3 +68,12 @@ impl ServerConfig {
         }
     }
 }
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "lowercase")]
+pub enum ClientKind {
+    Web,
+    Extension,
+    Android,
+}
+pub type MinimumVersions = std::collections::BTreeMap<ClientKind, semver::Version>;

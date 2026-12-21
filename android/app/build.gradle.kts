@@ -19,7 +19,7 @@ android {
         minSdk = 30
         targetSdk = 36
         versionCode = 1
-        versionName = "1.0.0"
+        versionName = groovy.json.JsonSlurper().parse(rootProject.file("../package.json")).let { (it as Map<*, *>)["version"] as String }
     }
 
     signingConfigs {

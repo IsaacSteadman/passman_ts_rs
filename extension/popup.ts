@@ -32,6 +32,7 @@ import {
 import {
   serverFetch,
   setServerOrigin,
+  setClientKind,
   serverUrl,
 } from "../frontend/serverOrigin";
 import type { PassTableData, VaultRoot } from "../frontend/PassTable";
@@ -795,6 +796,7 @@ lockMinutesSelect.addEventListener("change", async () => {
 async function start(): Promise<void> {
   initOneDriveGuide();
   await initWasm();
+  setClientKind("extension");
   settings = await loadSettings();
   const tabId = params.get("tab");
   tab =

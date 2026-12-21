@@ -34,6 +34,7 @@ running it with systemd and nginx.
 | Field                    | Default  | Meaning                                                                 |
 | ------------------------ | -------- | ----------------------------------------------------------------------- |
 | `ServerAccessPassword`   | required | unlimited access (accounts, shared vaults)                              |
+| `MinimumClientVersions` | `{}` | Optional minimum versions, e.g. `{"web":"1.0.0","extension":"1.0.0","android":"1.0.0"}`. When set, UI API requests must identify a client. Static files and machine boot requests remain available. |
 | `Port`                   | `8080`   | when `PORT` isn't set                                                   |
 | `MaxBufferedUploadBytes` | 256 MiB  | shared vault uploads held in memory at once (more are refused with 503) |
 | `RateLimit`              | below    | request rates, bans and throttling                                      |

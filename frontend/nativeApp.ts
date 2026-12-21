@@ -21,7 +21,11 @@ import { deleteUnlockKey, getUnlockKey, putUnlockKey } from "./deviceStore";
 import { fromBase64Url, toBase64Url } from "./passman_crypto_glue";
 import { setClipboardWriter } from "./PassTable";
 import { setFileSaver } from "./importExportPanel";
-import { setServerOrigin, setServerTransport } from "./serverOrigin";
+import {
+  setClientKind,
+  setServerOrigin,
+  setServerTransport,
+} from "./serverOrigin";
 
 /** The object the app injects (an androidx.webkit web message listener). */
 interface NativeBridge {
@@ -265,6 +269,7 @@ export interface NativeConfig {
 export async function startNativeApp(): Promise<NativeConfig> {
   const config = await callNative<NativeConfig>("config");
   if (config.server) setServerOrigin(config.server);
+  setClientKind("android");
   setServerTransport(nativeFetch);
   setKeyProtector(keystoreProtector);
   setClipboardWriter((text) => void callNative("copy", { text }));

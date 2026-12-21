@@ -25,6 +25,7 @@ passman_crypto = { path = "passman_crypto" }
 percent-encoding = "2.3.2"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
+semver = { version = "1", features = ["serde"] }
 sha2 = "0.10"
 subtle = "2.6.1"
 tokio = { version = "1.48.0", features = ["full"] }

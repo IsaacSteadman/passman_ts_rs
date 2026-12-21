@@ -640,6 +640,7 @@ mod tests {
         let config = ServerConfig {
             port: 0,
             cors: false,
+            minimum_client_versions: Default::default(),
             debug: false,
             pretty_policies_json: None,
             server_access_password: "root".to_string(),

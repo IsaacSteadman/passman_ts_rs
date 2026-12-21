@@ -82,6 +82,7 @@ pub struct GetWillMutUser {
 }
 
 pub struct AppState {
+    pub minimum_client_versions: crate::config::MinimumVersions,
     pub policies_and_config: Arc<PolicyStorage>,
     pub server_data_dir: PathBuf,
     /// Each user's lock, held (shared) while their file is read and

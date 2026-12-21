@@ -24,6 +24,7 @@ use tokio::sync::Semaphore;
 
 mod archive_cli;
 mod boot;
+mod client_version;
 mod config;
 mod push;
 mod rate_limit;
@@ -59,6 +60,7 @@ async fn app_state(
     Arc<PolicyStorage>,
     tokio::task::JoinHandle<()>,
 )> {
+    let minimum_client_versions = config.minimum_client_versions.clone();
     let rate_limiter = Arc::new(RateLimiter::new(config.rate_limit.clone()));
     let push_contact = config.push_contact.clone();
     let push_hosts = config.push_hosts.clone();
@@ -75,6 +77,7 @@ async fn app_state(
         PushService::load(&server_data_dir.join(".push"), push_contact, push_hosts).await?,
     );
     let state = web::Data::new(AppState {
+        minimum_client_versions,
         policies_and_config: policies_and_config.clone(),
         server_data_dir,
         user_locks: Mutex::new(HashMap::new()),
@@ -174,6 +177,7 @@ async fn main() -> anyhow::Result<()> {
             .app_data(app_state.clone())
             .app_data(frontend_mode.clone())
             .wrap(middleware::from_fn(snapshot::gate))
+            .wrap(middleware::from_fn(client_version::gate))
             .wrap(middleware::from_fn(rate_limit::middleware))
             .wrap(
                 DefaultHeaders::new()
@@ -228,6 +232,7 @@ mod tests {
         crate::config::ServerConfig {
             port: 8080,
             cors: false,
+            minimum_client_versions: Default::default(),
             debug: false,
             pretty_policies_json: None,
             server_access_password: "testpass".to_string(),

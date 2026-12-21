@@ -1,3 +1,5 @@
+import { clientHeader, type ClientKind } from "./clientVersion";
+import { messages } from "./failure";
 // Where the Passman server is, and how to reach it. The web app is served by
 // it, so it's the page's own origin; the browser extensions and the Android app
 // talk to a server the user picks. The Android app also sends the requests
@@ -55,8 +57,12 @@ export async function serverFetch(
   url: URL,
   init: RequestInit = {},
 ): Promise<Response> {
+  const headers = new Headers(init.headers);
+  headers.set("Passman-Client", clientHeader(kind)["Passman-Client"]);
+  init = { ...init, headers };
   for (let attempt = 0; ; attempt++) {
     const response = await transport(url.toString(), init);
+    if (response.status === 426) requireUpdate();
     if (attempt >= 5) return response;
     if (response.status === 409) {
       if ((await errorType(response)) !== "E_AUTH_CONFLICT") return response;
@@ -77,4 +83,42 @@ export async function serverFetch(
     }
     return response;
   }
+}
+
+let kind: ClientKind = "web";
+export function setClientKind(client: ClientKind) {
+  kind = client;
+}
+
+// Independent of transient status text and login/lock transitions. Keep the
+// page open so the user can rescue edits before reloading.
+function requireUpdate() {
+  if (document.getElementById("passman-update")) return;
+  const banner = document.createElement("div");
+  banner.id = "passman-update";
+  banner.setAttribute("role", "alert");
+  banner.textContent = messages.update;
+  Object.assign(banner.style, {
+    position: "fixed",
+    bottom: "0",
+    insetInline: "0",
+    padding: "1em",
+    background: "#782113",
+    color: "white",
+    zIndex: "2147483647",
+  });
+  if (kind === "web") {
+    const update = navigator.serviceWorker
+      ?.getRegistration()
+      .then((registration) => registration?.update())
+      .catch(() => undefined);
+    const reload = document.createElement("button");
+    reload.textContent = "Reload";
+    reload.onclick = async () => {
+      await update;
+      location.reload();
+    };
+    banner.append(" ", reload);
+  }
+  document.body.append(banner);
 }
