@@ -149,15 +149,12 @@ async function open(page: Page, data: unknown, remember = false) {
   });
   const url = "/pass-table?username=" + username;
   const seal = (value: unknown, key = initial) => {
-    const nonce = wasm.xchacha20_generate_nonce();
-    return Buffer.concat([
-      nonce,
+    return Buffer.from(
       wasm.xchacha20_encrypt(
         key.slice(64, 96),
-        nonce,
         Buffer.from(JSON.stringify(value)),
       ),
-    ]);
+    );
   };
   const res = await page.request.post(url, {
     headers: headers(initial),
@@ -194,11 +191,7 @@ async function open(page: Page, data: unknown, remember = false) {
       ).body();
       return JSON.parse(
         new TextDecoder().decode(
-          wasm.xchacha20_decrypt(
-            key.slice(64, 96),
-            blob.subarray(0, 24),
-            blob.subarray(24),
-          ),
+          wasm.xchacha20_decrypt(key.slice(64, 96), blob),
         ),
       );
     },

@@ -8,7 +8,7 @@ pub mod sharing;
 
 use chacha20poly1305::{
     XChaCha20Poly1305, XNonce,
-    aead::{Aead, AeadCore, KeyInit, OsRng},
+    aead::{Aead, AeadCore, KeyInit, OsRng, Payload},
 };
 use hkdf::Hkdf;
 use sha2::{Digest, Sha512};
@@ -77,71 +77,55 @@ pub fn xchacha20_key_size() -> usize {
     XCHACHA20_KEY_SIZE
 }
 
-/// Returns the XChaCha20-Poly1305 nonce size in bytes (24).
+// Blob v1 is PMBL || version || nonce || ciphertext || tag. Authenticate
+// the exact header. Future readers must explicitly allow each version.
+const BLOB_MAGIC: &[u8] = b"PMBL";
+const BLOB_VERSION: u8 = 1;
+const BLOB_UPDATE: &str = "Update Passman to open this blob";
+const BLOB_DAMAGED: &str = "Damaged Passman blob";
+
 #[wasm_bindgen]
-pub fn xchacha20_nonce_size() -> usize {
-    XCHACHA20_NONCE_SIZE
+pub fn xchacha20_encrypt(key: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, JsError> {
+    encrypt_blob(key, plaintext).map_err(js_err)
+}
+fn encrypt_blob(key: &[u8], plaintext: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let cipher =
+        XChaCha20Poly1305::new_from_slice(key).map_err(|_| anyhow::anyhow!("Invalid key"))?;
+    let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
+    let mut blob = BLOB_MAGIC.to_vec();
+    blob.push(BLOB_VERSION);
+    let encrypted = cipher
+        .encrypt(
+            &nonce,
+            Payload {
+                msg: plaintext,
+                aad: &blob,
+            },
+        )
+        .map_err(|_| anyhow::anyhow!("Encryption failed"))?;
+    blob.extend_from_slice(&nonce);
+    blob.extend(encrypted);
+    Ok(blob)
 }
 
-/// Generates a random 24-byte nonce suitable for use with
-/// [`xchacha20_encrypt`].  Uses the OS CSPRNG (or `window.crypto` on wasm32).
 #[wasm_bindgen]
-pub fn xchacha20_generate_nonce() -> Vec<u8> {
-    XChaCha20Poly1305::generate_nonce(&mut OsRng).to_vec()
+pub fn xchacha20_decrypt(key: &[u8], blob: &[u8]) -> Result<Vec<u8>, JsError> {
+    decrypt_blob(key, blob).map_err(js_err)
 }
-
-/// Encrypts `plaintext` with XChaCha20-Poly1305.
-///
-/// - `key` must be exactly 32 bytes.
-/// - `nonce` must be exactly 24 bytes (use [`xchacha20_generate_nonce`]).
-///
-/// Returns the ciphertext with the 16-byte Poly1305 authentication tag
-/// appended (i.e. `ciphertext.length == plaintext.length + 16`).
-#[wasm_bindgen]
-pub fn xchacha20_encrypt(key: &[u8], nonce: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, JsError> {
-    let key: &[u8; XCHACHA20_KEY_SIZE] = key.try_into().map_err(|_| {
-        JsError::new(&format!(
-            "key must be {XCHACHA20_KEY_SIZE} bytes, got {}",
-            key.len()
-        ))
-    })?;
-    let nonce: &[u8; XCHACHA20_NONCE_SIZE] = nonce.try_into().map_err(|_| {
-        JsError::new(&format!(
-            "nonce must be {XCHACHA20_NONCE_SIZE} bytes, got {}",
-            nonce.len()
-        ))
-    })?;
-    let nonce = XNonce::from_slice(nonce);
-    XChaCha20Poly1305::new(key.into())
-        .encrypt(nonce, plaintext)
-        .map_err(|e| JsError::new(&format!("encrypt error: {e}")))
-}
-
-/// Decrypts `ciphertext` (with appended 16-byte Poly1305 tag) using
-/// XChaCha20-Poly1305.
-///
-/// - `key` must be exactly 32 bytes.
-/// - `nonce` must be exactly 24 bytes.
-///
-/// Throws if authentication fails or inputs are malformed.
-#[wasm_bindgen]
-pub fn xchacha20_decrypt(key: &[u8], nonce: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, JsError> {
-    let key: &[u8; XCHACHA20_KEY_SIZE] = key.try_into().map_err(|_| {
-        JsError::new(&format!(
-            "key must be {XCHACHA20_KEY_SIZE} bytes, got {}",
-            key.len()
-        ))
-    })?;
-    let nonce: &[u8; XCHACHA20_NONCE_SIZE] = nonce.try_into().map_err(|_| {
-        JsError::new(&format!(
-            "nonce must be {XCHACHA20_NONCE_SIZE} bytes, got {}",
-            nonce.len()
-        ))
-    })?;
-    let nonce = XNonce::from_slice(nonce);
-    XChaCha20Poly1305::new(key.into())
-        .decrypt(nonce, ciphertext)
-        .map_err(|_| JsError::new("decryption failed: authentication tag mismatch or corrupt data"))
+fn decrypt_blob(key: &[u8], blob: &[u8]) -> anyhow::Result<Vec<u8>> {
+    use anyhow::ensure;
+    ensure!(
+        blob.starts_with(BLOB_MAGIC) && blob.len() > BLOB_MAGIC.len(),
+        BLOB_DAMAGED
+    );
+    ensure!(blob[BLOB_MAGIC.len()] == BLOB_VERSION, BLOB_UPDATE);
+    let (aad, body) = blob.split_at(BLOB_MAGIC.len() + 1);
+    ensure!(body.len() >= XCHACHA20_NONCE_SIZE + 16, BLOB_DAMAGED);
+    let (nonce, msg) = body.split_at(XCHACHA20_NONCE_SIZE);
+    XChaCha20Poly1305::new_from_slice(key)
+        .map_err(|_| anyhow::anyhow!("Invalid key"))?
+        .decrypt(XNonce::from_slice(nonce), Payload { msg, aad })
+        .map_err(|_| anyhow::anyhow!("Incorrect credentials or damaged data"))
 }
 
 use zeroize::{Zeroize, Zeroizing};

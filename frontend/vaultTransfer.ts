@@ -308,7 +308,8 @@ function fromJson(parsed: unknown): ImportSource {
           let plaintext: Uint8Array;
           try {
             plaintext = decryptBlob(key, data);
-          } catch {
+          } catch (e) {
+            if (e instanceof Failure) throw e;
             throw new ImportError(
               mode === "account"
                 ? "Wrong username or master password, or a damaged backup."

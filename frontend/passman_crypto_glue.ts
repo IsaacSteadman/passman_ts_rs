@@ -1,12 +1,11 @@
+import { Failure } from "./failure";
 import init, {
   account_keys,
   derive_key,
   hash_size,
   xchacha20_decrypt,
   xchacha20_encrypt,
-  xchacha20_generate_nonce,
   xchacha20_key_size,
-  xchacha20_nonce_size,
 } from "passman_crypto";
 import * as passmanCrypto from "passman_crypto";
 import { setWasm } from "./wasm";
@@ -14,7 +13,6 @@ import { setWasm } from "./wasm";
 // These are set by initWasm() before any function is called.
 export let SALT_LEN: number;
 export let XCHACHA20_KEY_SIZE: number;
-export let XCHACHA20_NONCE_SIZE: number;
 
 /**
  * Must be awaited once (e.g. via top-level await in main.ts) before calling
@@ -27,7 +25,6 @@ export async function initWasm(): Promise<void> {
   setWasm(passmanCrypto);
   SALT_LEN = hash_size();
   XCHACHA20_KEY_SIZE = xchacha20_key_size();
-  XCHACHA20_NONCE_SIZE = xchacha20_nonce_size();
 }
 
 /** Derives a SALT_LEN-byte key from a password string and a SALT_LEN-byte salt. */
@@ -56,47 +53,35 @@ export function deriveAccountKeys(
   };
 }
 
-/**
- * Encrypts `plaintext` with XChaCha20-Poly1305.  The returned blob has the
- * layout expected by the server and `decryptBlob`:
- *   nonce (XCHACHA20_NONCE_SIZE bytes) || ciphertext+tag
- *
- * The encryptionKey may be longer than XCHACHA20_KEY_SIZE; only the first
- * XCHACHA20_KEY_SIZE bytes are used (matching `decryptBlob`'s behaviour).
- */
+// Rust owns framing, nonce generation and authenticated version selection.
 export function encryptBlob(
   encryptionKey: Uint8Array,
   plaintext: Uint8Array,
 ): Uint8Array<ArrayBuffer> {
-  const nonce = xchacha20_generate_nonce();
-  const key = encryptionKey.slice(0, XCHACHA20_KEY_SIZE);
-  const ciphertext = xchacha20_encrypt(key, nonce, plaintext);
-  const blob = new Uint8Array(nonce.byteLength + ciphertext.byteLength);
-  blob.set(nonce, 0);
-  blob.set(ciphertext, nonce.byteLength);
-  return blob;
+  return xchacha20_encrypt(
+    encryptionKey.subarray(0, XCHACHA20_KEY_SIZE),
+    plaintext,
+  );
 }
 
-/**
- * Decrypts a blob produced by xchacha20_encrypt where the layout is:
- *   nonce (XCHACHA20_NONCE_SIZE bytes) || ciphertext+tag
- *
- * The encryptionKey may be longer than XCHACHA20_KEY_SIZE (e.g. 64 bytes from
- * Argon2); only the first XCHACHA20_KEY_SIZE bytes are used.
- */
 export function decryptBlob(
   encryptionKey: Uint8Array,
   blob: Uint8Array,
 ): Uint8Array {
-  if (blob.byteLength < XCHACHA20_NONCE_SIZE) {
-    throw new Error(
-      `blob too short: ${blob.byteLength} < ${XCHACHA20_NONCE_SIZE}`,
+  try {
+    return xchacha20_decrypt(
+      encryptionKey.subarray(0, XCHACHA20_KEY_SIZE),
+      blob,
     );
+  } catch (e) {
+    if (e instanceof Error) {
+      if (e.message === "Update Passman to open this blob")
+        throw new Failure("update");
+      if (e.message === "Damaged Passman blob") throw new Failure("damaged");
+    }
+    // A failed tag can also mean wrong credentials during offline unlock.
+    throw e;
   }
-  const nonce = blob.slice(0, XCHACHA20_NONCE_SIZE);
-  const ciphertext = blob.slice(XCHACHA20_NONCE_SIZE);
-  const key = encryptionKey.slice(0, XCHACHA20_KEY_SIZE);
-  return xchacha20_decrypt(key, nonce, ciphertext);
 }
 
 /** URL-safe base64 without padding, as the server expects. */
