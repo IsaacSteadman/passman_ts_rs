@@ -55,7 +55,6 @@ fn boot_requests_dir_from_env() -> Option<PathBuf> {
 const DATA_FORMAT: u64 = 1;
 
 async fn check_data_format(dir: &std::path::Path) -> anyhow::Result<()> {
-    use tokio::io::AsyncWriteExt;
     let path = dir.join(".format");
     match tokio::fs::read_to_string(&path).await {
         Ok(text) => {
@@ -68,11 +67,11 @@ async fn check_data_format(dir: &std::path::Path) -> anyhow::Result<()> {
                 "Unsupported server data format {version} in {path:?} (expected {DATA_FORMAT}). Update Passman or restore matching data."
             );
         }
+        // written whole or not at all: a power cut while creating the marker
+        // must not leave an empty one that stops the server from starting
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let mut file = tokio::fs::File::create_new(&path).await?;
-            file.write_all(format!("{DATA_FORMAT}\n").as_bytes())
+            crate::shared_vaults::write_atomic(&path, format!("{DATA_FORMAT}\n").as_bytes())
                 .await?;
-            file.sync_all().await?;
         }
         Err(e) => return Err(e.into()),
     }
