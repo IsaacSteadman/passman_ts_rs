@@ -1,4 +1,5 @@
 import type { SharedContent } from "./sharingCrypto";
+import { classifyTable } from "./tableFormat";
 // Three-way merge of a vault, used when a save is refused because another
 // session saved first. The server only sees ciphertext, so merging happens
 // here: `base` is the version this session last loaded or saved, `local` is
@@ -114,7 +115,8 @@ function mergeRecord<T extends object>(
 function defaultCell(type: PassTableColumn["type"]): CellValue {
   if (type === "textarea") return "";
   if (type === "link") return { url: "" };
-  return { type: "password", value: "" };
+  if (type === "password") return { type: "password", value: "" };
+  throw new Error("Update Passman to merge this column.");
 }
 
 function makeColumn(
@@ -125,7 +127,9 @@ function makeColumn(
 ): PassTableColumn {
   if (type === "textarea") return { id, label, type, data: data as string[] };
   if (type === "link") return { id, label, type, data: data as LinkCellData[] };
-  return { id, label, type, data: data as PasswordCellData[] };
+  if (type === "password")
+    return { id, label, type, data: data as PasswordCellData[] };
+  throw new Error("Update Passman to merge this column.");
 }
 
 /** Index of a table's rows and columns by id. */
@@ -251,6 +255,16 @@ function mergeTable(
   // a table present on only one side is taken as is
   if (!local || !remote) return structuredClone((local ?? remote)!);
 
+  if (
+    [base, local, remote].some((t) => t && classifyTable(t) === "read-only")
+  ) {
+    const result = merge3(base, local, remote);
+    if (result.conflict)
+      conflicts.push(
+        `Read-only table "${remote.name}" changed in both sessions`,
+      );
+    return structuredClone(result.value!);
+  }
   const b = base && new TableView(base);
   const l = new TableView(local);
   const r = new TableView(remote);

@@ -238,7 +238,9 @@ async function finishUnlock(result: LoginResult | string): Promise<void> {
   if (context.mode === "fill") showFill();
   else if (context.mode === "save") showSave();
   else if (context.mode === "passkey-get") showPasskeys(context.passkey!);
-  else showPasskeyCreate(context.passkey!);
+  else if (context.mode === "passkey-create")
+    showPasskeyCreate(context.passkey!);
+  else setStatus("Update Passman.");
 }
 
 async function unlockWithBiometrics(): Promise<void> {
@@ -814,6 +816,8 @@ function heading(): string {
       return `Sign in to ${request?.rpId}${app}`;
     case "passkey-create":
       return `Save a passkey for ${request?.rpId}${app}`;
+    default:
+      return "Update Passman.";
   }
 }
 

@@ -13,6 +13,7 @@ import type {
   PassTableData,
   PasswordCellData,
 } from "./PassTable";
+import { knownPasswordType } from "./tableFormat";
 import { isKeyCellType, validKeyCell } from "./keyCells";
 import { decodePasskey } from "./passkeys";
 import {
@@ -374,7 +375,9 @@ function parseTable(value: unknown, index: number): PassTableData {
           data: data.map(parsePassword(at)),
         };
       default:
-        throw new ImportError(`${at} has an unknown type.`);
+        if (typeof column.type !== "string")
+          throw new ImportError(`${at} has an invalid type.`);
+        return { ...column, id: "" } as PassTableColumn;
     }
   });
   const rows = columns[0]?.data.length ?? 0;
@@ -406,23 +409,16 @@ const parseLink =
 const parsePassword =
   (at: string) =>
   (cell: unknown): PasswordCellData => {
-    if (
-      !isRecord(cell) ||
-      typeof cell.type !== "string" ||
-      typeof cell.value !== "string"
-    )
+    if (!isRecord(cell) || typeof cell.type !== "string")
+      throw new ImportError(`${at} has a damaged password.`);
+    if (!knownPasswordType(cell.type)) return cell as PasswordCellData;
+    if (typeof cell.value !== "string")
       throw new ImportError(`${at} has a damaged password.`);
     if (isKeyCellType(cell.type)) {
       if (!validKeyCell(cell.type, cell.value))
         throw new ImportError(`${at} has a damaged key.`);
       return { ...cell, type: cell.type, value: cell.value };
     }
-    if (
-      cell.type !== "password" &&
-      cell.type !== "mfa-key" &&
-      cell.type !== "passkey"
-    )
-      throw new ImportError(`${at} has a damaged password.`);
     if (cell.type === "passkey") {
       const passkey = decodePasskey(cell.value);
       if (passkey == null)

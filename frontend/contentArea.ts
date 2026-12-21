@@ -1,3 +1,4 @@
+import { classifyTable } from "./tableFormat";
 import { classifyVault, forWrite, readOnlyMessage } from "./vaultFormat";
 import { passwordProblem } from "./passwordStrength";
 import {
@@ -600,7 +601,9 @@ export function initContentArea(
   /** Mutates currentData to revert the entry; returns the inverse entry, or
    *  null if the entry can no longer be applied. */
   function revertEntry(entry: HistoryEntry): HistoryEntry | null {
-    if (!currentData) return null;
+    if (!currentData || callbacks.readOnly) return null;
+    const target = currentData.tables.find((t) => t.id === entry.tableId);
+    if (target && classifyTable(target) !== "writable") return null;
 
     switch (entry.kind) {
       case "cell-edit": {
@@ -692,6 +695,8 @@ export function initContentArea(
       case "col-delete": {
         const tbl = currentData.tables.find((t) => t.id === entry.tableId);
         if (!tbl) return null;
+        if (!["textarea", "link", "password"].includes(entry.colMeta.type))
+          return null;
         const insertIdx = Math.min(entry.colIndex, tbl.columns.length);
 
         const rowIdToVal = new Map(
@@ -794,6 +799,8 @@ export function initContentArea(
           tableSnapshot: snap,
         };
       }
+      default:
+        return null;
     }
   }
 

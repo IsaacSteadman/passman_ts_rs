@@ -1,3 +1,4 @@
+import { classifyTable } from "./tableFormat";
 import {
   type PassgenOptions,
   type PassgenLength,
@@ -261,6 +262,7 @@ export function initPassgenPanel(
     while (addTableSelect.options.length > 1) addTableSelect.remove(1);
     if (data) {
       for (const table of data) {
+        if (classifyTable(table) !== "writable") continue;
         const opt = document.createElement("option");
         opt.value = table.name;
         opt.textContent = table.name;
@@ -294,7 +296,7 @@ export function initPassgenPanel(
       return;
     }
     const table = data.find((t) => t.name === tableName);
-    if (!table) {
+    if (!table || classifyTable(table) !== "writable") {
       activeDisplay.textContent = "Table not found.";
       return;
     }

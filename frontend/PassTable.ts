@@ -1,3 +1,4 @@
+import { classifyTable, knownPasswordType } from "./tableFormat";
 import { type VaultFormat } from "./vaultFormat";
 import {
   type KeyCellType,
@@ -197,6 +198,8 @@ export function describeHistoryEntry(entry: HistoryEntry): string {
       return `Added table "${entry.tableName}"`;
     case "table-delete":
       return `Deleted table "${entry.tableSnapshot.name}"`;
+    default:
+      return "A change from a newer version";
   }
 }
 
@@ -205,7 +208,8 @@ export function describeHistoryEntry(entry: HistoryEntry): string {
 export function getDefaultCellValue(type: PassTableColumn["type"]): CellValue {
   if (type === "textarea") return "";
   if (type === "link") return { url: "" };
-  return { type: "password", value: "" };
+  if (type === "password") return { type: "password", value: "" };
+  throw new Error("Update Passman to edit this column.");
 }
 
 /** Write a CellValue into the correctly-typed data array at rowIdx. */
@@ -221,8 +225,12 @@ export function setCellValue(
       text: undefined,
       ...(value as LinkCellData),
     };
-  else
-    col.data[rowIdx] = { ...col.data[rowIdx], ...(value as PasswordCellData) };
+  else if (col.type === "password") {
+    const current = col.data[rowIdx];
+    if (current && !knownPasswordType(current.type))
+      throw new Error("Read-only cell. Update Passman.");
+    col.data[rowIdx] = { ...current, ...(value as PasswordCellData) };
+  } else throw new Error("Update Passman to edit this column.");
 }
 
 /** Splice a CellValue into the correctly-typed data array at rowIdx. */
@@ -234,7 +242,9 @@ export function spliceCellValue(
   if (col.type === "textarea") col.data.splice(rowIdx, 0, value as string);
   else if (col.type === "link")
     col.data.splice(rowIdx, 0, value as LinkCellData);
-  else col.data.splice(rowIdx, 0, value as PasswordCellData);
+  else if (col.type === "password")
+    col.data.splice(rowIdx, 0, value as PasswordCellData);
+  else throw new Error("Update Passman to edit this column.");
 }
 
 /** Deep equality check for CellValue (string | LinkCellData | PasswordCellData). */
@@ -580,6 +590,10 @@ function renderLink(td: HTMLTableCellElement, data: LinkCellData) {
 }
 
 function renderPassword(td: HTMLTableCellElement, data: PasswordCellData) {
+  if (!knownPasswordType(data.type)) {
+    td.textContent = "Update Passman";
+    return;
+  }
   if (!data.value) {
     const s = document.createElement("span");
     s.textContent = "—";
@@ -980,6 +994,20 @@ export function renderPassTable(
   callbacks: PassTableCallbacks,
   onDelete?: () => void,
 ) {
+  if (classifyTable(data) === "read-only") {
+    callbacks = { ...callbacks, readOnly: true };
+    const note = document.createElement("p");
+    note.textContent =
+      "Read-only table. Update Passman to use unsupported columns or cells.";
+    dom.append(note);
+    // Render known columns without interpreting or modifying opaque payloads.
+    data = {
+      ...data,
+      columns: data.columns.filter((c) =>
+        ["textarea", "link", "password"].includes(c.type),
+      ),
+    };
+  }
   // ── Card ──────────────────────────────────────────────────────────────────
   const card = document.createElement("div");
   card.className = "pm-card";
@@ -995,6 +1023,7 @@ export function renderPassTable(
     callbacks.onFetchBeforeEdit();
   });
   nameEl.addEventListener("blur", () => {
+    if (callbacks.readOnly) return;
     const previousName = data.name;
     const trimmed = nameEl.textContent?.trim() ?? "";
     const newName = trimmed || previousName;

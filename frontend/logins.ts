@@ -1,3 +1,5 @@
+import { checkVault } from "./vaultFormat";
+import { classifyTable } from "./tableFormat";
 // Logins in a vault's tables, as the browser extensions and the Android app's
 // autofill see them. Tables are free-form, so a row is a login when it has a
 // link (the site) and a username, password or MFA key; which column holds the
@@ -101,6 +103,7 @@ export function loginsIn(
 ): Login[] {
   const logins: Login[] = [];
   for (const table of tables) {
+    if (classifyTable(table) !== "writable") continue;
     const userCol = usernameColumn(table);
     const nameCol = nameColumn(table);
     table.rowIds.forEach((rowId, row) => {
@@ -269,6 +272,7 @@ export function appSite(app: AndroidApp, label: string): Site {
 export function loginTables(vault: VaultRoot): PassTableData[] {
   return vault.tables.filter(
     (t) =>
+      classifyTable(t) === "writable" &&
       t.columns.some((c) => c.type === "link") &&
       (passwordColumn(t) != null || t.columns.some(isPasskeyColumn)),
   );
@@ -281,11 +285,15 @@ class VaultEdit {
   readonly entries: HistoryEntry[] = [];
   private readonly timestamp = new Date().toISOString();
 
-  constructor(private readonly vault: VaultRoot) {}
+  constructor(private readonly vault: VaultRoot) {
+    checkVault(vault, true);
+  }
 
   /** The table `tableId`, or a new "Logins" table if it's `NEW_TABLE`. */
   table(tableId: string): PassTableData {
     const found = this.vault.tables.find((t) => t.id === tableId);
+    if (found && classifyTable(found) !== "writable")
+      throw new Error("Read-only table. Update Passman.");
     if (found) return found;
     const table: PassTableData = {
       id: crypto.randomUUID(),
@@ -382,6 +390,7 @@ function rowOf(
   login: Login,
 ): { table: PassTableData; row: number } | null {
   const table = vault.tables.find((t) => t.id === login.tableId);
+  if (table && classifyTable(table) !== "writable") return null;
   const row = table?.rowIds.indexOf(login.rowId) ?? -1;
   return table == null || row < 0 ? null : { table, row };
 }
