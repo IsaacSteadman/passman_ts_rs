@@ -906,6 +906,46 @@ mod tests {
 
     const ETAG_0_1: &str = "\"0-1\"";
 
+    #[actix_web::test]
+    async fn future_shared_submissions_do_not_replace_the_head() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let state = make_test_app(tmpdir.path()).await;
+        let app = init_app!(state);
+        let alice = TestUser::new("alice", None);
+        setup_users!(app, alice);
+        let r0 = make_record(None, &alice, &[(&alice, true, true)]);
+        let (status, _) = post_frames!(
+            app,
+            alice,
+            "/shared-vaults",
+            frames(&[&r0, &make_version(&alice, 0, 1, false, 10)]),
+            None
+        );
+        assert_eq!(status, 201);
+        let mut next =
+            sharing::parse_record(&make_record(Some(&r0), &alice, &[(&alice, true, true)]))
+                .unwrap();
+        next.v = 2;
+        let future = sharing::sign_record(&alice.secret, &next).unwrap();
+        let (_, response) = post_frames!(
+            app,
+            alice,
+            &format!("/shared-vaults/{VAULT_ID}/records"),
+            frames(&[&future, &make_version(&alice, 1, 2, true, 10)]),
+            Some(ETAG_0_1)
+        );
+        assert_eq!(response["type"], "server-update-required");
+        let wire = make_version(&alice, 0, 2, false, 10);
+        let parts = sharing::decode_frames(&wire, 4).unwrap();
+        let mut body: VersionBody = serde_json::from_slice(parts[0]).unwrap();
+        body.v = 3;
+        let future = sharing::sign_version(&alice.secret, &body, parts[2], parts[3]).unwrap();
+        let (_, response) = put_version!(app, alice, future, ETAG_0_1);
+        assert_eq!(response["type"], "server-update-required");
+        let (status, _) = put_version!(app, alice, wire, ETAG_0_1);
+        assert_eq!(status, 200);
+    }
+
     /// Managers change the member list, writers save, and everyone sees only
     /// the epochs they were in.
     #[actix_web::test]
@@ -2597,10 +2637,10 @@ mod tests {
             std::fs::read_to_string(&marker).unwrap().trim(),
             DATA_FORMAT.to_string()
         );
-        std::fs::write(&marker, "999").unwrap();
+        std::fs::write(&marker, "2").unwrap();
         let err = app_state(dir, test_config(), None).await.err().unwrap();
         assert!(err.to_string().contains("Update Passman"));
-        assert_eq!(std::fs::read_to_string(marker).unwrap(), "999");
+        assert_eq!(std::fs::read_to_string(marker).unwrap(), "2");
     }
 
     #[actix_web::test]
@@ -2672,6 +2712,43 @@ mod tests {
         }
         let req = test::TestRequest::get().uri("/").to_request();
         assert_eq!(test::call_and_read_body(&app, req).await, "new app");
+    }
+
+    #[actix_web::test]
+    async fn frozen_user_and_future_header() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("server_data");
+        std::fs::create_dir(&data).unwrap();
+        for file in ["plinth", ".format"] {
+            std::fs::copy(
+                format!("tests/fixtures/v1/server_data/{file}"),
+                data.join(file),
+            )
+            .unwrap();
+        }
+        let state = make_test_app(tmp.path()).await;
+        let app = init_app!(state);
+        let key = derive_client_auth_key("plinth", "plinth sorrel quaver tundra");
+        let get = || {
+            with_credentials(test::TestRequest::get(), &key)
+                .uri("/pass-table?username=plinth")
+                .to_request()
+        };
+        let res = test::call_service(&app, get()).await;
+        assert_eq!(res.status().as_u16(), 200);
+        assert_eq!(
+            &test::read_body(res).await[..],
+            include_bytes!("../tests/fixtures/v1/personal.pmbl")
+        );
+        let user = data.join("plinth");
+        let mut bytes = std::fs::read(&user).unwrap();
+        bytes[..4].copy_from_slice(&4u32.to_le_bytes());
+        std::fs::write(&user, &bytes).unwrap();
+        let res = test::call_service(&app, get()).await;
+        assert_eq!(res.status().as_u16(), 500);
+        let body: serde_json::Value = test::read_body_json(res).await;
+        assert_eq!(body["type"], "server-update-required");
+        assert_eq!(std::fs::read(user).unwrap(), bytes);
     }
 
     #[actix_web::test]

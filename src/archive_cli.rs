@@ -218,3 +218,23 @@ fn recovery_copy_checks_both_kdf_ids() {
             .contains("newer version")
     );
 }
+
+#[test]
+fn frozen_snapshots() {
+    let account: Value =
+        serde_json::from_str(include_str!("../tests/fixtures/v1/account.json")).unwrap();
+    let auth = ["username", "password"].map(|field| account[field].as_str().unwrap().to_string());
+    for file in ["password", "account", "offline", "recovery"] {
+        let wrapper: Value =
+            serde_json::from_slice(&fs::read(format!("tests/fixtures/v1/{file}.passman")).unwrap())
+                .unwrap();
+        let snapshot = unlock_snapshot(&wrapper, &auth).unwrap();
+        assert_eq!(snapshot["vault"], account["vault"]);
+        if file == "recovery" {
+            assert_eq!(
+                snapshot["shared"][0]["vault"]["infrastructure"]["keyring"]["signer"],
+                URL_SAFE_NO_PAD.encode(include_bytes!("../tests/fixtures/v1/alice.bundle"))
+            );
+        }
+    }
+}
