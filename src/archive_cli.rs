@@ -162,11 +162,9 @@ fn unlock_snapshot(wrapper: &Value, auth: &[String; 2]) -> Result<Value> {
         wrapper["format"] == "passman-backup" && wrapper["version"] == 1,
         "unsupported personal backup"
     );
-    let password = match wrapper["mode"].as_str() {
-        Some("password") => auth[1].clone(),
-        Some("account") => {
-            serde_json::to_string(&["passman-backup-account-v1", &auth[0], &auth[1]])?
-        }
+    let username = match wrapper["mode"].as_str() {
+        Some("password") => None,
+        Some("account") => Some(auth[0].as_str()),
         _ => anyhow::bail!("unknown backup mode"),
     };
     let suite = wrapper["kdf"]
@@ -175,7 +173,8 @@ fn unlock_snapshot(wrapper: &Value, auth: &[String; 2]) -> Result<Value> {
         .context("Invalid KDF or newer version of Passman")?;
     let plain = archive::unlock(
         suite,
-        &password,
+        username,
+        &auth[1],
         &STANDARD.decode(wrapper["salt"].as_str().context("missing salt")?)?,
         &STANDARD.decode(wrapper["data"].as_str().context("missing data")?)?,
     )?;

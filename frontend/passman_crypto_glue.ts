@@ -1,8 +1,10 @@
 import { Failure } from "./failure";
 import init, {
   account_keys,
+  derive_account_backup_key,
   derive_key,
   hash_size,
+  normalize_username,
   xchacha20_decrypt,
   xchacha20_encrypt,
   xchacha20_key_size,
@@ -37,6 +39,25 @@ export function deriveKey(
     throw new Error(`salt must be ${SALT_LEN} bytes, got ${salt.byteLength}`);
   }
   return derive_key(password, salt, suite);
+}
+
+/** The key of a backup protected by `username`'s master password. */
+export function deriveAccountBackupKey(
+  username: string,
+  password: string,
+  salt: Uint8Array,
+  suite: number,
+): Uint8Array {
+  if (salt.byteLength !== SALT_LEN) {
+    throw new Error(`salt must be ${SALT_LEN} bytes, got ${salt.byteLength}`);
+  }
+  return derive_account_backup_key(username, password, salt, suite);
+}
+
+/** A username as the server stores it (NFKC, the same tables the key
+ *  derivation uses), so it doesn't depend on the keyboard it was typed on. */
+export function canonicalUsername(username: string): string {
+  return normalize_username(username);
 }
 
 /** An account's auth and encryption keys, from one Argon2id of the password

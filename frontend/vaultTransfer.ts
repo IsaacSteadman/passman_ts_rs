@@ -23,6 +23,7 @@ import {
   toBase64Url,
   SALT_LEN,
   decryptBlob,
+  deriveAccountBackupKey,
   deriveKey,
   encryptBlob,
 } from "./passman_crypto_glue";
@@ -153,15 +154,10 @@ function backupKey(
   salt: Uint8Array,
   username?: string,
 ) {
-  if (mode === "account" && !username)
-    throw new ImportError("Enter the original vault username.");
-  return deriveKey(
-    mode === "account"
-      ? JSON.stringify(["passman-backup-account-v1", username, password])
-      : password,
-    salt,
-    chooseSuite({ reported: kdf }),
-  );
+  const suite = chooseSuite({ reported: kdf });
+  if (mode === "password") return deriveKey(password, salt, suite);
+  if (!username) throw new ImportError("Enter the original vault username.");
+  return deriveAccountBackupKey(username, password, salt, suite);
 }
 
 export function encryptBackup(

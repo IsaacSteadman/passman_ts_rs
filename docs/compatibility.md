@@ -43,6 +43,8 @@ Fingerprint the entire identity bundle. An unknown bundle byte blocks actions re
 
 Identifiers select compiled allowlists only. Never accept parameters from data. Unknown IDs require an update. Reject anything below `MIN_KDF` or a device pin. Use `NEWEST_KDF` for new keys. Raise pins after successful changes in `RememberedAccount.suite`, the `passman-kdf` IndexedDB store and extension settings.
 
+Passwords and usernames are NFKC-normalized in Rust (`passman_crypto::normalize`) before every derivation, and the server only accepts usernames already in that form. Normalization is part of every suite. Unicode's stability policy keeps assigned characters' forms fixed. Only characters unassigned in the current `unicode-normalization` tables can change, so check its release notes when updating it. The known-answer tests catch any change.
+
 Remove retired suites from the normal login allowlist. Only an explicit user-confirmed upgrade may use one. A fresh device has no pin to detect a server misreporting the suite.
 
 ### Adding suite 2

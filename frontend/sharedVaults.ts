@@ -5,6 +5,7 @@ import { classifyVault, readOnlyMessage } from "./vaultFormat";
 
 import type { Session } from "./contentArea";
 import { listSharedVaults } from "./deviceStore";
+import { canonicalUsername } from "./passman_crypto_glue";
 import {
   type VaultRoot,
   type BootMachine,
@@ -313,7 +314,7 @@ export function initSharedVaultsPanel(
 
   verifyForm.addEventListener("submit", (event) => {
     event.preventDefault();
-    void startVerifying(verifyName.value.trim());
+    void startVerifying(canonicalUsername(verifyName.value.trim()));
   });
 
   /** Looks `name` up and opens the dialog for verifying them. */

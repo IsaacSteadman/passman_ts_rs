@@ -132,13 +132,38 @@ fn decrypt_blob(key: &[u8], blob: &[u8]) -> anyhow::Result<Vec<u8>> {
 
 use zeroize::{Zeroize, Zeroizing};
 
-// Own the scratch space so it is wiped on both success and error.
+/// NFKC, so text typed on another keyboard, OS or input method (composed
+/// or decomposed accents, full-width forms, other spaces) derives the same
+/// keys. Part of every suite: it happens here, in one place, so all clients
+/// use the same Unicode tables.
+pub fn normalize(text: &str) -> Zeroizing<String> {
+    use unicode_normalization::UnicodeNormalization;
+    // Reserve enough that typical text never reallocates and leaves a copy.
+    let mut out = Zeroizing::new(String::with_capacity(text.len() * 3));
+    out.extend(text.nfkc());
+    out
+}
+
+/// Whether `text` is already what [`normalize`] makes of it.
+pub fn is_normalized(text: &str) -> bool {
+    unicode_normalization::is_nfkc(text)
+}
+
+/// The canonical form of a username, which the server requires.
+#[wasm_bindgen]
+pub fn normalize_username(username: &str) -> String {
+    normalize(username).to_string()
+}
+
+// Own the scratch space so it is wiped on both success and error. Every
+// password reaches Argon2 through here, normalized.
 pub(crate) fn derive_into(
     argon: &argon2::Argon2<'_>,
     password: &str,
     salt: &[u8],
     output: &mut [u8],
 ) -> Result<(), argon2::Error> {
+    let password = normalize(password);
     let mut blocks = Zeroizing::new(vec![argon2::Block::default(); argon.params().block_count()]);
     argon.hash_password_into_with_memory(password.as_bytes(), salt, output, &mut blocks[..])
 }
@@ -169,6 +194,37 @@ pub fn file_key(
     )
     .map_err(|e| anyhow::anyhow!("Argon2 failed: {e:?}"))?;
     Ok(output)
+}
+
+/// The key of a backup protected by the account's master password. The
+/// password is normalized before it is packed, so the packing can't make two
+/// equivalent passwords differ.
+pub fn account_backup_key(
+    username: &str,
+    password: &str,
+    salt: &[u8],
+    suite: u32,
+) -> anyhow::Result<Zeroizing<[u8; HASH_SIZE]>> {
+    let packed = Zeroizing::new(serde_json::to_string(&[
+        "passman-backup-account-v1",
+        &normalize(username),
+        &normalize(password),
+    ])?);
+    file_key(&packed, salt, suite)
+}
+
+#[wasm_bindgen]
+pub fn derive_account_backup_key(
+    username: &str,
+    password: &str,
+    salt: &[u8],
+    suite: f64,
+) -> Result<Vec<u8>, JsError> {
+    Ok(
+        account_backup_key(username, password, salt, suite_number(suite)?)
+            .map_err(js_err)?
+            .to_vec(),
+    )
 }
 
 // wasm-bindgen coerces u32 arguments modulo 2^32. Reject aliases before casting.
@@ -216,6 +272,7 @@ impl Drop for AccountKeys {
 
 /// The Argon2 salt of `username`'s account.
 fn account_salt(username: &str, suite: u32) -> [u8; HASH_SIZE] {
+    let username = normalize(username);
     Sha512::new()
         .chain_update(b"passman account salt v2\0")
         .chain_update(suite.to_le_bytes())
@@ -697,6 +754,51 @@ pub fn archive_open(data: &[u8], keys: &[u8], signer: &[u8]) -> Result<Vec<u8>, 
 #[cfg(test)]
 mod known_answer {
     use super::*;
+
+    const KAT_NON_ASCII_AUTH: &str = concat!(
+        "05b6808351e2fdbea2fd04eb30bc1c612d0c414f8ee234824541d9214960cb69",
+        "4d2d8021dad6637a84a43fa1bf4276c183da24615982e5e8078701aff20a64f8"
+    );
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn equivalent_spellings_derive_the_same_keys() {
+        // composed, decomposed, full-width letters and a no-break space
+        let passwords = [
+            "p\u{e4}ss w\u{f6}rd",
+            "pa\u{308}ss wo\u{308}rd",
+            "\u{ff50}\u{e4}\u{ff53}\u{ff53}\u{a0}w\u{f6}rd",
+        ];
+        let usernames = ["Jos\u{e9}", "Jose\u{301}", "\u{ff2a}\u{ff4f}\u{ff53}\u{e9}"];
+        let keys = |u: &str, p: &str| {
+            let k = derive_account_keys(u, p, 1).unwrap();
+            (hex(&k.auth_key), hex(&k.encryption_key))
+        };
+        let expected = keys(usernames[0], passwords[0]);
+        for (u, p) in usernames.iter().zip(passwords) {
+            assert_eq!(keys(u, p), expected);
+        }
+        // Frozen: normalization is part of suite 1.
+        assert_eq!(expected.0, KAT_NON_ASCII_AUTH);
+        assert_ne!(keys("Jose", "pass word").0, expected.0);
+
+        let salt = [9; HASH_SIZE];
+        assert_eq!(
+            hex(&file_key(passwords[1], &salt, 1).unwrap()[..]),
+            hex(&file_key(passwords[2], &salt, 1).unwrap()[..])
+        );
+        // A full-width quote must not change an account backup's packing.
+        assert_eq!(
+            hex(&account_backup_key(usernames[2], "a\u{ff02}b", &salt, 1).unwrap()[..]),
+            hex(&account_backup_key(usernames[0], "a\"b", &salt, 1).unwrap()[..])
+        );
+        assert!(is_normalized(usernames[0]));
+        assert!(!is_normalized(usernames[1]) && !is_normalized(usernames[2]));
+        assert_eq!(normalize_username(usernames[2]), usernames[0]);
+    }
 
     #[test]
     fn suite_domains_and_file_vector() {

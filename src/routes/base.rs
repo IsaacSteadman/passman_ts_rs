@@ -338,6 +338,15 @@ pub fn validate_username(username: &str) -> Result<(), HttpResponse> {
             "message": "must contain no more than 64 characters",
         })));
     }
+    // One spelling per name (clients send passman_crypto::normalize's form),
+    // so equivalent text can't become two accounts or two salts.
+    if !passman_crypto::is_normalized(username) {
+        return Err(HttpResponse::BadRequest().json(json!({
+            "type": "E_AUTH",
+            "param": "username",
+            "message": "the username isn't in normalized (NFKC) form",
+        })));
+    }
     Ok(())
 }
 

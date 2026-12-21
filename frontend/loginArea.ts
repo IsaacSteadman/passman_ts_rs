@@ -17,6 +17,7 @@ import {
   type CachedVault,
 } from "./deviceStore";
 import {
+  canonicalUsername,
   decryptBlob,
   deriveAccountKeys,
   encryptBlob,
@@ -261,6 +262,7 @@ export async function unlockWithPassword(
   extensionPin?: number,
 ): Promise<LoginResult | string> {
   try {
+    username = canonicalUsername(username);
     const id = accountId(username, serverNs);
     const pinned = Math.max(
       extensionPin ?? 0,

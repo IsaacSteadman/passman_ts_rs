@@ -154,9 +154,19 @@ pub fn open_into(
     Ok(())
 }
 
-/// Unlock a browser-generated personal recovery copy using its existing KDF.
-pub fn unlock(suite: u32, password: &str, salt: &[u8], data: &[u8]) -> Result<Vec<u8>> {
-    let key = crate::file_key(password, salt, suite)?;
+/// Unlock a browser-generated personal recovery copy using its existing KDF:
+/// its own password, or `username`'s master password for an account copy.
+pub fn unlock(
+    suite: u32,
+    username: Option<&str>,
+    password: &str,
+    salt: &[u8],
+    data: &[u8],
+) -> Result<Vec<u8>> {
+    let key = match username {
+        Some(username) => crate::account_backup_key(username, password, salt, suite)?,
+        None => crate::file_key(password, salt, suite)?,
+    };
     crate::decrypt_blob(&key[..32], data)
 }
 
@@ -170,10 +180,10 @@ mod tests {
         let key = crate::derive_key("recovery password", &salt, 1.0).unwrap();
         let data = crate::encrypt_blob(&key[..32], b"recovery copy").unwrap();
         assert_eq!(
-            unlock(1, "recovery password", &salt, &data).unwrap(),
+            unlock(1, None, "recovery password", &salt, &data).unwrap(),
             b"recovery copy"
         );
-        assert!(unlock(1, "wrong password", &salt, &data).is_err());
+        assert!(unlock(1, None, "wrong password", &salt, &data).is_err());
     }
 
     #[test]

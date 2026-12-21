@@ -5,6 +5,7 @@ import { passwordProblem } from "./passwordStrength";
 import { initOfflineBackup } from "./offlineBackup";
 import { initOneDriveGuide } from "./oneDriveGuide";
 import {
+  canonicalUsername,
   deriveAccountKeys,
   toBase64Url,
   initWasm,
@@ -256,7 +257,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     event.preventDefault();
     errorPanel.textContent = "";
 
-    const username = regUsernameInput.value;
+    const username = canonicalUsername(regUsernameInput.value);
     const password = regPasswordInput.value;
     const confirm = regConfirmInput.value;
 

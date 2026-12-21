@@ -45,6 +45,7 @@ x509-cert = { version = "0.3", features = ["builder", "pem"] }
 getrandom_04 = { package = "getrandom", version = "0.4", features = ["sys_rng"] }
 rand_core = "0.10"
 pkcs1 = "0.8"
+unicode-normalization = "0.1.26"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.2", features = ["js"] }

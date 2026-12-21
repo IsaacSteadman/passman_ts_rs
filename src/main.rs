@@ -907,6 +907,15 @@ mod tests {
     const ETAG_0_1: &str = "\"0-1\"";
 
     #[actix_web::test]
+    async fn usernames_must_be_normalized() {
+        use routes::base::validate_username;
+        assert!(validate_username("Jos\u{e9}").is_ok());
+        // full-width letters: the client sends the NFKC form "Joe"
+        assert!(validate_username("\u{ff2a}\u{ff4f}\u{ff45}").is_err());
+        assert!(validate_username("Joe").is_ok());
+    }
+
+    #[actix_web::test]
     async fn future_shared_submissions_do_not_replace_the_head() {
         let tmpdir = tempfile::tempdir().unwrap();
         let state = make_test_app(tmpdir.path()).await;

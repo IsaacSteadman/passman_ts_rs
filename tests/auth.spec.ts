@@ -132,3 +132,46 @@ test("weak master passwords are rejected on registration and change", async ({ p
   await page.click("input[name='submit-chg-pass']");
   await expect(page.locator("span[name='chg-pass-status']")).toContainText("minimum 4/4");
 });
+
+test("names and passwords typed in another Unicode form still log in", async ({
+  page,
+}) => {
+  // Registered with composed letters, logged in with decomposed and
+  // full-width ones: NFKC makes them the same account and the same keys.
+  const suffix = String(Date.now()).slice(-6);
+  const name = (e: string) => `Jos${e}${suffix}`;
+  const password = (e: string, space: string) =>
+    `cr${e}me br${e}l${e}e${space}walnut harbor quince`;
+  await page.goto(START);
+  await page.waitForLoadState("networkidle");
+  await page.click("#login .pm-auth-tab:has-text('Register')");
+  await page.fill("#register input[name=username]", name("\u00e9"));
+  await page.fill("#register input[name=new_pass]", password("\u00e8", " "));
+  await page.fill(
+    "#register input[name=confirm_new_pass]",
+    password("\u00e8", " "),
+  );
+  await page.click("#register input[name=submit]");
+  await expect(page.locator("#error-panel")).toContainText("Account created");
+
+  await page.goto(START);
+  await page.waitForLoadState("networkidle");
+  await page.fill("#login-username", name("e\u0301"));
+  await page.fill("#login-password", password("e\u0300", "\u00a0"));
+  await page.click("#login input[name='submit']");
+  await expect(page.locator("#content")).toBeVisible({ timeout: 30_000 });
+
+  // The server only accepts the normalized spelling.
+  const response = await page.request.get(
+    `/pass-table?username=${encodeURIComponent("\uff2a\uff4f\uff53\u00e9")}`,
+    {
+      headers: {
+        "Passman-Server-Pass": "test",
+        "Passman-Kdf": "1",
+        "Passman-Auth-Key": "A".repeat(86),
+      },
+    },
+  );
+  expect(response.status()).toBe(400);
+  expect(await response.text()).toContain("NFKC");
+});

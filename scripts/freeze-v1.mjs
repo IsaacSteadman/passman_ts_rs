@@ -64,13 +64,10 @@ const infrastructure = {
 for (const name of ["password", "account", "offline", "recovery"]) {
   const mode = name === "account" ? "account" : "password",
     salt = randomBytes(64);
-  const key = w.derive_key(
+  const key =
     mode === "account"
-      ? json(["passman-backup-account-v1", username, password])
-      : password,
-    salt,
-    1,
-  );
+      ? w.derive_account_backup_key(username, password, salt, 1)
+      : w.derive_key(password, salt, 1);
   const header = { version: 1, mode, kdf: 1 };
   const shared =
     name === "recovery"

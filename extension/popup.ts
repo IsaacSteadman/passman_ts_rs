@@ -12,6 +12,7 @@ import { initOneDriveGuide } from "../frontend/oneDriveGuide";
 // filled but not changed here.
 
 import {
+  canonicalUsername,
   decryptBlob,
   encryptBlob,
   fromBase64Url,
@@ -351,7 +352,7 @@ unlockForm.addEventListener("submit", async (event) => {
       return;
     }
     setStatus("Unlocking…");
-    const username = field(unlockForm, "username").value;
+    const username = canonicalUsername(field(unlockForm, "username").value);
     const serverPass = field(unlockForm, "server_pass").value;
     const serverNs = field(unlockForm, "server_ns").value;
     const pinId = JSON.stringify([origin, username]);
