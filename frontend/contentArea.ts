@@ -705,6 +705,7 @@ export function initContentArea(
         let newCol: PassTableData["columns"][number];
         if (entry.colMeta.type === "textarea") {
           newCol = {
+            ...entry.colMeta,
             id: entry.colMeta.id,
             label: entry.colMeta.label,
             type: "textarea",
@@ -712,6 +713,7 @@ export function initContentArea(
           };
         } else if (entry.colMeta.type === "link") {
           newCol = {
+            ...entry.colMeta,
             id: entry.colMeta.id,
             label: entry.colMeta.label,
             type: "link",
@@ -719,6 +721,7 @@ export function initContentArea(
           };
         } else {
           newCol = {
+            ...entry.colMeta,
             id: entry.colMeta.id,
             label: entry.colMeta.label,
             type: "password",
@@ -744,6 +747,7 @@ export function initContentArea(
         if (colIdx < 0) return null;
 
         const col = tbl.columns[colIdx];
+        const { data: _cells, ...colMeta } = col;
         const cellsByRowId = tbl.rowIds.map((rowId, rowIdx) => ({
           rowId,
           value: structuredClone(col.data[rowIdx]) as CellValue,
@@ -755,7 +759,7 @@ export function initContentArea(
           timestamp: new Date().toISOString(),
           tableId: entry.tableId,
           tableName: entry.tableName,
-          colMeta: { id: col.id, label: col.label, type: col.type },
+          colMeta,
           cellsByRowId,
           colIndex: colIdx,
         };
@@ -1563,7 +1567,7 @@ export function initContentArea(
 
     async setBoot(boot: BootData): Promise<boolean> {
       if (currentData == null || callbacks.readOnly) return false;
-      currentData.boot = structuredClone(boot);
+      currentData.boot = { ...currentData.boot, ...structuredClone(boot) };
       await saveVault();
       return valuesEqual(baseData?.boot?.machines, boot.machines);
     },

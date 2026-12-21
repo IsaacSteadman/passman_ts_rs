@@ -14,7 +14,7 @@ import type {
   PasswordCellData,
 } from "./PassTable";
 import { isKeyCellType, validKeyCell } from "./keyCells";
-import { decodePasskey, passkeyCell } from "./passkeys";
+import { decodePasskey } from "./passkeys";
 import {
   fromBase64Url,
   toBase64Url,
@@ -356,11 +356,18 @@ function parseTable(value: unknown, index: number): PassTableData {
       case "textarea":
         if (!data.every((cell) => typeof cell === "string"))
           throw new ImportError(`${at} has a value that isn't text.`);
-        return { id: "", label, type: "textarea", data };
+        return { ...column, id: "", label, type: "textarea", data };
       case "link":
-        return { id: "", label, type: "link", data: data.map(parseLink(at)) };
+        return {
+          ...column,
+          id: "",
+          label,
+          type: "link",
+          data: data.map(parseLink(at)),
+        };
       case "password":
         return {
+          ...column,
           id: "",
           label,
           type: "password",
@@ -374,6 +381,7 @@ function parseTable(value: unknown, index: number): PassTableData {
   if (columns.some((column) => column.data.length !== rows))
     throw new ImportError(`${where} has columns of different lengths.`);
   return {
+    ...value,
     id: "",
     name: value.name,
     rowIds: Array.from({ length: rows }, () => ""),
@@ -391,8 +399,8 @@ const parseLink =
     )
       throw new ImportError(`${at} has a damaged link.`);
     return cell.text === undefined
-      ? { url: cell.url }
-      : { url: cell.url, text: cell.text };
+      ? { ...cell, url: cell.url }
+      : { ...cell, url: cell.url, text: cell.text };
   };
 
 const parsePassword =
@@ -407,7 +415,7 @@ const parsePassword =
     if (isKeyCellType(cell.type)) {
       if (!validKeyCell(cell.type, cell.value))
         throw new ImportError(`${at} has a damaged key.`);
-      return { type: cell.type, value: cell.value };
+      return { ...cell, type: cell.type, value: cell.value };
     }
     if (
       cell.type !== "password" &&
@@ -419,9 +427,8 @@ const parsePassword =
       const passkey = decodePasskey(cell.value);
       if (passkey == null)
         throw new ImportError(`${at} has a damaged passkey.`);
-      return passkeyCell(passkey);
     }
-    return { type: cell.type, value: cell.value };
+    return { ...cell, type: cell.type, value: cell.value };
   };
 
 /** Gives the tables new ids (so they never clash with the vault's) and
@@ -437,6 +444,7 @@ export function prepareForVault(
       name = `${table.name} (imported${n > 1 ? ` ${n}` : ""})`;
     used.add(name);
     return {
+      ...structuredClone(table),
       id: crypto.randomUUID(),
       name,
       rowIds: table.rowIds.map(() => crypto.randomUUID()),

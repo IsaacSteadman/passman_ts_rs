@@ -448,11 +448,9 @@ export function initImportExportPanel(
         )
       )
         return;
-      current.tables = vault.tables;
-      current.history = vault.history;
-      current.boot = vault.boot;
-      current.sharing = vault.sharing;
-      current.revision = Math.max(current.revision ?? 0, vault.revision ?? 0);
+      const revision = Math.max(current.revision ?? 0, vault.revision ?? 0);
+      Object.defineProperties(current, Object.getOwnPropertyDescriptors(vault));
+      current.revision = revision;
       resetImport();
       refresh();
       await recordChanges([]);
@@ -486,7 +484,7 @@ export function initImportExportPanel(
       importStatus.textContent = "Choose something to import.";
       return;
     }
-    if (machines.length) current.boot = { machines: all };
+    if (machines.length) current.boot = { ...current.boot, machines: all };
     const entries = countEntries(added);
     current.tables.push(...added);
     refresh();

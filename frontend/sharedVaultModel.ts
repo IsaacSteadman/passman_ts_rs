@@ -250,44 +250,6 @@ interface Synced {
   tablesJson: string;
 }
 
-/** Merges a vault's contents: tables and history as for the user's own vault,
- *  the name as one value. Conflicts resolve to `remote`. */
-function mergeContent(
-  base: sc.SharedContent,
-  local: sc.SharedContent,
-  remote: sc.SharedContent,
-): { merged: sc.SharedContent; conflicts: string[] } {
-  const { merged, conflicts } = mergeVaults(base, local, remote);
-  let name = remote.name;
-  if (remote.name === base.name) name = local.name;
-  else if (local.name !== base.name && local.name !== remote.name)
-    conflicts.push("The vault's name");
-  const minHistory =
-    remote.minHistory === base.minHistory
-      ? local.minHistory
-      : remote.minHistory;
-  const content: sc.SharedContent = {
-    name,
-    ...merged,
-    boot: merged.boot,
-    history: merged.history,
-  };
-  if (minHistory != null) content.minHistory = minHistory;
-  if (remote.infrastructure) {
-    if (valuesEqual(remote.infrastructure, base.infrastructure))
-      content.infrastructure = structuredClone(local.infrastructure);
-    else {
-      content.infrastructure = structuredClone(remote.infrastructure);
-      if (
-        !valuesEqual(local.infrastructure, base.infrastructure) &&
-        !valuesEqual(local.infrastructure, remote.infrastructure)
-      )
-        conflicts.push("Infrastructure settings");
-    }
-  }
-  return { merged: content, conflicts };
-}
-
 const HISTORY_LIMIT = 100;
 
 export class SharedVault {
@@ -664,7 +626,7 @@ export class SharedVault {
       return;
     }
     checkVault(latest.content, true);
-    const { merged, conflicts } = mergeContent(
+    const { merged, conflicts } = mergeVaults(
       this.synced.content,
       this.data,
       latest.content,

@@ -215,8 +215,14 @@ export function setCellValue(
   value: CellValue,
 ): void {
   if (col.type === "textarea") col.data[rowIdx] = value as string;
-  else if (col.type === "link") col.data[rowIdx] = value as LinkCellData;
-  else col.data[rowIdx] = value as PasswordCellData;
+  else if (col.type === "link")
+    col.data[rowIdx] = {
+      ...col.data[rowIdx],
+      text: undefined,
+      ...(value as LinkCellData),
+    };
+  else
+    col.data[rowIdx] = { ...col.data[rowIdx], ...(value as PasswordCellData) };
 }
 
 /** Splice a CellValue into the correctly-typed data array at rowIdx. */
@@ -496,7 +502,11 @@ function unRenderColCellEdit(
     const [urlInput, textInput] = td.getElementsByTagName("input");
     const url = urlInput.value;
     const text = textInput.value;
-    col.data[rowIndex] = text.length ? { url, text } : { url };
+    col.data[rowIndex] = {
+      ...col.data[rowIndex],
+      url,
+      text: text || undefined,
+    };
   } else if (col.type === "password") {
     const select = td.getElementsByTagName("select")[0];
     const input = td.getElementsByTagName("input")[0];
@@ -506,10 +516,15 @@ function unRenderColCellEdit(
       const keyInput = td.querySelector<HTMLInputElement>(
         `[data-key-type="${select.value}"] input[name=key-value]`,
       );
-      col.data[rowIndex] = { type: select.value, value: keyInput?.value ?? "" };
+      col.data[rowIndex] = {
+        ...col.data[rowIndex],
+        type: select.value,
+        value: keyInput?.value ?? "",
+      };
       return;
     }
     col.data[rowIndex] = {
+      ...col.data[rowIndex],
       type: select.value as "password" | "mfa-key",
       value: input.value,
     };
@@ -1026,7 +1041,7 @@ export function renderPassTable(
     const removeBtn = iconBtn("xmark", "Remove column", "pm-danger");
     removeBtn.addEventListener("click", async () => {
       const colIdx = th.cellIndex;
-      const colMeta = { id: col.id, label: col.label, type: col.type };
+      const { data: _cells, ...colMeta } = col;
       const cellsByRowId = data.rowIds.map((rowId, rowIdx) => ({
         rowId,
         value: structuredClone(col.data[rowIdx]) as CellValue,

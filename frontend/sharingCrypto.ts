@@ -316,17 +316,14 @@ export function newRecord(
 
 /** The JSON of a vault's tables, name and settings, as encrypted. */
 export function tablesPlaintext(content: SharedContent): string {
+  // History and public service settings travel in separate frames.
   return JSON.stringify({
-    keyring: content.infrastructure?.keyring,
-    recovery: content.infrastructure?.recovery,
-    changes: content.infrastructure?.changes,
-    format: content.format,
-    readVersion: content.readVersion,
-    writeVersion: content.writeVersion,
-    name: content.name,
-    tables: content.tables,
-    boot: content.boot,
-    minHistory: content.minHistory,
+    ...content,
+    history: undefined,
+    infrastructure: content.infrastructure && {
+      ...content.infrastructure,
+      service: undefined,
+    },
   });
 }
 
@@ -414,35 +411,19 @@ export function decryptVersion(
   const [service, encrypted] =
     header.v === 2 ? decodeFrames(tables, 2) : [null, tables];
   const tablesJson = decoder.decode(decryptBlob(keys.tables, encrypted));
-  const parsed = JSON.parse(tablesJson) as VaultFormat & {
-    keyring: Infrastructure["keyring"];
-    recovery: Infrastructure["recovery"];
-    changes: Infrastructure["changes"];
-    name: string;
-    tables: PassTableData[];
-    boot?: SharedContent["boot"];
-    minHistory?: number;
-  };
+  const parsed = JSON.parse(tablesJson) as SharedContent;
   checkVault(parsed);
   return {
-    body: JSON.parse(decoder.decode(body)) as VersionBody,
+    body: header,
     tablesJson,
     content: {
+      ...parsed,
       infrastructure: service
         ? {
+            ...parsed.infrastructure!,
             service: JSON.parse(decoder.decode(service)),
-            keyring: parsed.keyring,
-            recovery: parsed.recovery,
-            changes: parsed.changes,
           }
         : undefined,
-      format: parsed.format,
-      readVersion: parsed.readVersion,
-      writeVersion: parsed.writeVersion,
-      name: parsed.name,
-      tables: parsed.tables,
-      boot: parsed.boot,
-      minHistory: parsed.minHistory,
       history: JSON.parse(
         decoder.decode(decryptBlob(keys.history, history)),
       ) as HistoryEntry[],

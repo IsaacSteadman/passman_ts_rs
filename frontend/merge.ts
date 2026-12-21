@@ -1,3 +1,4 @@
+import type { SharedContent } from "./sharingCrypto";
 // Three-way merge of a vault, used when a save is refused because another
 // session saved first. The server only sees ciphertext, so merging happens
 // here: `base` is the version this session last loaded or saved, `local` is
@@ -62,6 +63,54 @@ function merge3<T>(
   return { value: remote, conflict: true };
 }
 
+// Treat each extension field as an opaque JSON value. Absence is a
+// change too. Object.fromEntries also handles keys such as "__proto__".
+function extras(
+  base: object | undefined,
+  local: object | undefined,
+  remote: object | undefined,
+  known: string[],
+  conflicts: string[],
+  where: string,
+) {
+  const fields = (value?: object) =>
+    new Map<string, unknown>(Object.entries(value ?? {}));
+  const b = fields(base),
+    l = fields(local),
+    r = fields(remote);
+  const result = new Map<string, unknown>();
+  for (const key of new Set([...l.keys(), ...r.keys()])) {
+    if (known.includes(key)) continue;
+    const { value, conflict } = merge3(b.get(key), l.get(key), r.get(key));
+    if (conflict)
+      conflicts.push(`${where}: field "${key}" changed in both sessions`);
+    if (value !== undefined) result.set(key, structuredClone(value));
+  }
+  return Object.fromEntries(result);
+}
+
+// Keep related known fields (e.g. a secret's type and value) atomic.
+function mergeRecord<T extends object>(
+  base: T | undefined,
+  local: T | undefined,
+  remote: T | undefined,
+  known: string[],
+  conflicts: string[],
+  where: string,
+) {
+  if (!local || !remote) return merge3(base, local, remote);
+  const select = (item: T) =>
+    Object.fromEntries(Object.entries(item).filter(([k]) => known.includes(k)));
+  const result = merge3(base && select(base), select(local), select(remote));
+  return {
+    conflict: result.conflict,
+    value: {
+      ...extras(base, local, remote, known, conflicts, where),
+      ...result.value,
+    } as T,
+  };
+}
+
 function defaultCell(type: PassTableColumn["type"]): CellValue {
   if (type === "textarea") return "";
   if (type === "link") return { url: "" };
@@ -120,7 +169,10 @@ class TableView {
   ): boolean {
     const col = side.cols.get(colId)!;
     const baseCol = base?.cols.get(colId);
-    if (baseCol && (baseCol.label !== col.label || baseCol.type !== col.type))
+    if (
+      baseCol &&
+      !same({ ...baseCol, data: undefined }, { ...col, data: undefined })
+    )
       return true;
     return side.table.rowIds.some((rowId) => {
       const before = base?.cell(rowId, colId) ?? defaultCell(col.type);
@@ -267,17 +319,48 @@ function mergeTable(
       if (lv === undefined && rv === undefined) return defaultCell(type);
       if (lv === undefined) return rv!;
       if (rv === undefined) return lv;
-      const cell = merge3(b?.cell(rowId, colId), lv, rv);
+      const before = b?.cell(rowId, colId);
+      const cell =
+        typeof lv === "object" && typeof rv === "object"
+          ? mergeRecord(
+              typeof before === "object" ? before : undefined,
+              lv,
+              rv,
+              type === "link" ? ["url", "text"] : ["type", "value"],
+              conflicts,
+              where,
+            )
+          : merge3(before, lv, rv);
       if (cell.conflict)
         conflicts.push(
           `${where}, row ${i + 1}, column "${rc!.label}": changed differently in both sessions`,
         );
       return cell.value!;
     });
-    return makeColumn(colId, label.value!, type, structuredClone(data));
+    const fields =
+      lc && rc
+        ? extras(bc, lc, rc, ["id", "type", "label", "data"], conflicts, where)
+        : structuredClone((rc ?? lc)!);
+    return {
+      ...fields,
+      ...makeColumn(colId, label.value!, type, structuredClone(data)),
+    };
   });
 
-  return { id: remote.id, name: name.value!, rowIds, columns };
+  return {
+    ...extras(
+      base,
+      local,
+      remote,
+      ["id", "name", "rowIds", "columns"],
+      conflicts,
+      where,
+    ),
+    id: remote.id,
+    name: name.value!,
+    rowIds,
+    columns,
+  };
 }
 
 /** Identifies a history entry (for finding it in another copy of the
@@ -301,7 +384,47 @@ function mergeHistory(
   base: HistoryEntry[],
   local: HistoryEntry[],
   remote: HistoryEntry[],
+  conflicts: string[],
 ): HistoryEntry[] {
+  // History is immutable here, but a newer writer can annotate entries.
+  // Only match unambiguous events, since one action may log several edits.
+  const event = (e: HistoryEntry) =>
+    canonical([
+      e.kind,
+      e.timestamp,
+      e.tableId,
+      "rowId" in e && e.rowId,
+      "colId" in e && e.colId,
+    ]);
+  function index(items: HistoryEntry[]) {
+    const positions = new Map<string, number>();
+    items.forEach((entry, i) => {
+      const key = event(entry);
+      positions.set(key, positions.has(key) ? -1 : i);
+    });
+    return positions;
+  }
+  const bi = index(base),
+    li = index(local),
+    ri = index(remote);
+  local = [...local];
+  remote = [...remote];
+  base = base.map((entry) => {
+    const key = event(entry);
+    const left = li.get(key) ?? -1,
+      right = ri.get(key) ?? -1;
+    if (bi.get(key) === -1 || left < 0 || right < 0) return entry;
+    const merged = extras(
+      entry,
+      local[left],
+      remote[right],
+      [],
+      conflicts,
+      "History",
+    ) as HistoryEntry;
+    local[left] = remote[right] = merged;
+    return merged;
+  });
   const keyed = (history: HistoryEntry[]) =>
     history.map((entry) => ({ entry, key: historyKey(entry) }));
   const l = keyed(local);
@@ -339,10 +462,13 @@ function mergeSharing(
     ...Object.keys(remote?.contacts ?? {}),
   ]);
   for (const name of names) {
-    const contact = merge3(
+    const contact = mergeRecord(
       base?.contacts[name],
       local?.contacts[name],
       remote?.contacts[name],
+      ["fingerprint", "method", "verifiedAt"],
+      conflicts,
+      name,
     );
     if (contact.conflict)
       conflicts.push(
@@ -366,7 +492,18 @@ function mergeSharing(
     )
       accepted[id] = entry;
   }
-  const merged: SharingData = { identitySecret: secret.value, contacts };
+  const merged: SharingData = {
+    ...extras(
+      base,
+      local,
+      remote,
+      ["identitySecret", "contacts", "accepted"],
+      conflicts,
+      "Sharing",
+    ),
+    identitySecret: secret.value,
+    contacts,
+  };
   if (Object.keys(accepted).length > 0) merged.accepted = accepted;
   return merged;
 }
@@ -392,12 +529,70 @@ function mergeBoot(
   ];
   const machines: BootMachine[] = [];
   for (const id of ids) {
-    const machine = merge3(b.get(id), l.get(id), r.get(id));
+    const left = l.get(id),
+      right = r.get(id);
+    // Keep the machine and its release policy atomic, including the key
+    // pair, while merging annotations at both levels independently.
+    const known = (item?: BootMachine) => {
+      if (!item) return;
+      const { vkSecret, ekCertificates, created, updated } = item;
+      const {
+        machineId,
+        akPublicKey,
+        dkPublicKey,
+        vkPublicKey,
+        enforcedPcrs,
+        pcrSets,
+        keyIds,
+      } = item.policy;
+      return {
+        vkSecret,
+        ekCertificates,
+        created,
+        updated,
+        policy: {
+          machineId,
+          akPublicKey,
+          dkPublicKey,
+          vkPublicKey,
+          enforcedPcrs,
+          pcrSets,
+          keyIds,
+        },
+      };
+    };
+    const machine =
+      left && right
+        ? merge3<BootMachine>(known(b.get(id)), known(left), known(right))
+        : merge3(b.get(id), left, right);
+    if (machine.value && left && right) {
+      const chosen = machine.value;
+      machine.value = {
+        ...extras(b.get(id), left, right, Object.keys(chosen), conflicts, id),
+        ...chosen,
+        policy: {
+          ...extras(
+            b.get(id)?.policy,
+            left.policy,
+            right.policy,
+            Object.keys(chosen.policy),
+            conflicts,
+            id,
+          ),
+          ...chosen.policy,
+        },
+      };
+    }
     if (machine.conflict)
       conflicts.push(`Boot release machine ${id} was changed in both sessions`);
     if (machine.value != null) machines.push(structuredClone(machine.value));
   }
-  return local != null || remote != null ? { machines } : undefined;
+  return local != null || remote != null
+    ? {
+        ...extras(base, local, remote, ["machines"], conflicts, "Boot"),
+        machines,
+      }
+    : undefined;
 }
 
 /** Whether two JSON values are equal, whatever the order of object keys. */
@@ -405,6 +600,18 @@ export function valuesEqual(a: unknown, b: unknown): boolean {
   return same(a, b);
 }
 
+// Shared content has the same tables, history and boot data. Its other
+// fields (name, infrastructure and retention) merge as individual values.
+export function mergeVaults(
+  base: SharedContent,
+  local: SharedContent,
+  remote: SharedContent,
+): { merged: SharedContent; conflicts: string[] };
+export function mergeVaults(
+  base: VaultRoot,
+  local: VaultRoot,
+  remote: VaultRoot,
+): MergeResult;
 export function mergeVaults(
   base: VaultRoot,
   local: VaultRoot,
@@ -438,11 +645,33 @@ export function mergeVaults(
   ).map((id) => mergeTable(b.get(id), l.get(id), r.get(id), conflicts));
 
   const merged: VaultRoot = {
-    format: remote.format,
+    ...extras(
+      base,
+      local,
+      remote,
+      [
+        "format",
+        "readVersion",
+        "writeVersion",
+        "tables",
+        "history",
+        "sharing",
+        "boot",
+        "revision",
+      ],
+      conflicts,
+      "Vault",
+    ),
+    format: Math.max(local.format, remote.format),
     readVersion: remote.readVersion,
     writeVersion: remote.writeVersion,
     tables,
-    history: mergeHistory(base.history, local.history, remote.history),
+    history: mergeHistory(
+      base.history,
+      local.history,
+      remote.history,
+      conflicts,
+    ),
   };
   const sharing = mergeSharing(
     base.sharing,

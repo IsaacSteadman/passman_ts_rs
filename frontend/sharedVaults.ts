@@ -344,7 +344,10 @@ export function initSharedVaultsPanel(
         if (sharing == null) return;
         await deps.setSharing({
           ...sharing,
-          contacts: { ...sharing.contacts, [name]: contact },
+          contacts: {
+            ...sharing.contacts,
+            [name]: { ...sharing.contacts[name], ...contact },
+          },
         });
         renderContacts();
         for (const card of cards.values()) card.render();
@@ -479,7 +482,10 @@ export function initSharedVaultsPanel(
     if (seq != null && seq > vault.latest.body.seq) return false;
     const saved = await deps.setSharing({
       ...sharing,
-      accepted: { ...sharing.accepted, [vault.id]: vault.checkpoint() },
+      accepted: {
+        ...sharing.accepted,
+        [vault.id]: { ...Object(previous), ...vault.checkpoint() },
+      },
     });
     vault.refreshPending();
     return saved;
@@ -896,6 +902,7 @@ export function initSharedVaultsPanel(
             )
               return;
             data.boot = {
+              ...data.boot,
               machines: data.boot?.machines.filter((m) => m !== machine) ?? [],
             };
             this.renderTables(false);
@@ -1269,7 +1276,11 @@ export function initSharedVaultsPanel(
     checkpointAccepted() {
       const accepted = deps.getSharing()?.accepted;
       if (!accepted) return;
-      for (const { vault } of active()) accepted[vault.id] = vault.checkpoint();
+      for (const { vault } of active())
+        accepted[vault.id] = {
+          ...Object(accepted[vault.id]),
+          ...vault.checkpoint(),
+        };
     },
     snapshots: () =>
       active().map(({ vault }) => ({
@@ -1294,7 +1305,7 @@ export function initSharedVaultsPanel(
         selection.tables,
         vault.data.tables.map((t) => t.name),
       );
-      if (machines.length) vault.data.boot = { machines };
+      if (machines.length) vault.data.boot = { ...vault.data.boot, machines };
       vault.data.tables.push(...added);
       for (const t of added)
         vault.data.history.push({
